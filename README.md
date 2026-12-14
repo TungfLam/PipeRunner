@@ -138,7 +138,7 @@ The UI generates the stored `args` automatically. You can also add a `File Input
 ## Job lifecycle and recovery
 
 - Waiting jobs and steps use `await`; `running` means a tool slot has been granted. A job returns to `await` if its next tool has no free slot.
-- Each tool's **Max concurrent runs** applies across every run and rerun of that workflow for the current user. Limits are shared by node ID, with FIFO admission. Changing a limit affects subsequent admissions; reducing it does not kill active commands.
+- For each user, jobs across workflows with the same **Command** share a FIFO queue. The lowest **Max concurrent runs** among active jobs governs new admissions. Saved workflows without active jobs do not contribute. Lowering a limit leaves existing processes running.
 - Individual jobs can be cancelled and rerun while siblings continue. Reruns resume at the first unfinished step, reuse successful upstream outputs, and keep new outputs/logs in separate attempt folders. Missing prerequisite files produce a skipped result instead of an apparently running job.
 - New runs retain a workflow snapshot. Legacy runs validate their step IDs against the current workflow before rerunning and retain a snapshot after the first accepted rerun.
 - Run **one backend per DATA_ROOT**, on Linux. An owner file rejects a second live backend. On startup, interrupted active jobs are marked `cancelled` before the API opens; successful results are retained. Existing `pending`/`waiting` records are normalized automatically. Recovery does not restart commands; use Rerun.

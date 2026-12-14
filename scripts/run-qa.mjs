@@ -120,6 +120,56 @@ try {
     assert.equal(maximum, 1);
   });
 
+  await test("Same Command shares a FIFO queue and the lowest active limit across workflows", async () => {
+    const high = await createWorkflow([tool("High", 3)]);
+    const low = await createWorkflow([tool("Low")]);
+    const equal = await createWorkflow([tool("Equal")]);
+    const runningCount = async (id) => (await read(id)).items.filter((item) => item.status === "running").length;
+    const waitRunning = (id, count) => waitFor(async () => await runningCount(id) === count, `${count} running in ${id}`);
+
+    const firstLow = await start(1, 3000, low._id);
+    await waitRunning(firstLow._id, 1);
+    const secondLow = await start(1, 100, equal._id);
+    const highRun = await start(3, 1000, high._id);
+    assert.equal((await read(secondLow._id)).items[0].status, "await");
+    assert.ok((await read(highRun._id)).items.every((item) => item.status === "await" && !item.startedAt));
+    const firstFinished = await finished(firstLow._id);
+    const secondFinished = await finished(secondLow._id);
+    const highFinished = await finished(highRun._id);
+    assert.ok(Date.parse(secondFinished.items[0].startedAt) >= Date.parse(firstFinished.items[0].steps[0].finishedAt));
+    assert.ok(Date.parse(highFinished.items[0].startedAt) >= Date.parse(secondFinished.items[0].steps[0].finishedAt));
+
+    const activeHigh = await start(4, 12000, high._id);
+    await waitRunning(activeHigh._id, 3); // Idle low-limit workflows do not contribute.
+    const lateLow = await start(1, 3000, low._id);
+    assert.equal((await read(lateLow._id)).items[0].status, "await");
+    assert.equal(await runningCount(activeHigh._id), 3);
+    await request(`/runs/${activeHigh._id}/cancel`, { itemIds: ["item_001", "item_002"] }, token);
+    assert.equal((await read(activeHigh._id)).items[3].status, "await");
+    assert.equal((await read(lateLow._id)).items[0].status, "await");
+    await request(`/runs/${lateLow._id}/cancel`, {}, token);
+    await waitFor(async () => !!(await read(activeHigh._id)).items[3].startedAt, "slot after low-limit waiter cancelled");
+    await request(`/runs/${activeHigh._id}/cancel`, {}, token);
+
+    const otherProject = (await request("/projects", { name: "Other account" }, stranger.token, "POST", 201)).project;
+    const otherFlow = (await request(`/projects/${otherProject._id}/workflows`, {
+      name: "Same command, separate account", nodes: [tool("Other")]
+    }, stranger.token, "POST", 201)).workflow;
+    const different = tool("Different");
+    different.toolConfig = { bin: "/bin/cp", args: ["/dev/null", "{{outputs.result}}"], maxConcurrent: 1 };
+    const differentFlow = await createWorkflow([different]);
+    const held = await start(1, 5000, low._id);
+    await waitRunning(held._id, 1);
+    const independent = await start(1, 20, differentFlow._id);
+    const other = (await request(`/workflows/${otherFlow._id}/runs`, {
+      textInputs: { value: ["other"] }, params: { delay: 20 }
+    }, stranger.token, "POST", 201)).run;
+    assert.equal((await finished(independent._id)).status, "success");
+    await waitFor(async () => (await request(`/runs/${other._id}`, undefined, stranger.token)).run.status === "success", "other account finishes");
+    assert.equal(await runningCount(held._id), 1);
+    await request(`/runs/${held._id}/cancel`, {}, token);
+  });
+
   await test("Live concurrency updates and cancel all", async () => {
     const run = await start(8, 2000);
     await waitFor(async () => (await read(run._id)).items.some((item) => item.process), "first running");

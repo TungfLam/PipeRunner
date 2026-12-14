@@ -40,9 +40,17 @@ interface StoredRun {
   workingDir?: string; startedAt?: Date; finishedAt?: Date; errorMessage?: string;
   workflowSnapshot?: Graph; params: Record<string, string | number | boolean>; revision?: number;
 }
+interface CommandLimit {
+  key: string;
+  limit: number;
+}
+
+type ExecutionInput = Omit<Execution, "controller" | "done" | "commandLimits">;
+
 interface Execution {
   runId: string; userId: string; workflowId: string; item: PreparedRunItem; attemptId: string;
   controller: AbortController; done: Promise<void>; graph: Graph; order: WorkflowNode[];
+  commandLimits: Map<string, CommandLimit>;
   startIndex: number; previousSteps: RunStep[]; outputs: StoredFile[]; failure?: Error;
 }
 export interface BatchResult { acceptedItemIds: string[]; skipped: Array<{ itemId: string; reason: string }> }
@@ -51,7 +59,25 @@ export class WorkflowRunnerService {
   private executions = new Map<string, Execution>();
   private locks = new Map<string, Promise<unknown>>();
   private shuttingDown = false;
-  private limitVersions = new Map<string, number>();
+  private workflowLimits = new Map<string, { version: number; nodes: Map<string, CommandLimit> }>();
+
+  private commandKey(userId: string, node: WorkflowNode) {
+    return JSON.stringify([userId, node.toolConfig.bin.trim()]);
+  }
+
+  private refreshCommandLimits(keys: Set<string>) {
+    const minimums = new Map<string, number>();
+    for (const execution of this.executions.values()) {
+      for (const { key, limit } of execution.commandLimits.values()) {
+        if (keys.has(key)) minimums.set(key, Math.min(minimums.get(key) ?? Infinity, limit));
+      }
+    }
+    for (const key of keys) {
+      const limit = minimums.get(key);
+      if (limit === undefined) executionScheduler.removeIdlePool(key);
+      else executionScheduler.setLimit(key, limit);
+    }
+  }
 
   private key(runId: string, itemId: string) { return `${runId}:${itemId}`; }
   private async locked<T>(runId: string, action: () => Promise<T>): Promise<T> {
@@ -109,11 +135,23 @@ export class WorkflowRunnerService {
     }
   }
   updateLimits(userId: string, workflowId: string, nodes: WorkflowNode[], updatedAt?: Date) {
-    const key = `${userId}:${workflowId}`;
+    const key = JSON.stringify([userId, workflowId]);
     const version = updatedAt ? new Date(updatedAt).getTime() : 0;
-    if (version < (this.limitVersions.get(key) || 0)) return;
-    this.limitVersions.set(key, version);
-    for (const node of nodes) executionScheduler.setLimit(`${userId}:${workflowId}:${node.id}`, node.toolConfig.maxConcurrent || 1);
+    if (version < (this.workflowLimits.get(key)?.version ?? 0)) return;
+    const limits = new Map(nodes.filter((node) => node.type !== "fileInput").map((node) =>
+      [node.id, { key: this.commandKey(userId, node), limit: node.toolConfig.maxConcurrent ?? 1 }]));
+    this.workflowLimits.set(key, { version, nodes: limits });
+    const affected = new Set<string>();
+    for (const execution of this.executions.values()) {
+      if (execution.userId !== userId || execution.workflowId !== workflowId) continue;
+      for (const [id, previous] of execution.commandLimits) {
+        const next = limits.get(id);
+        if (next?.key !== previous.key || previous.limit === next.limit) continue;
+        execution.commandLimits.set(id, next);
+        affected.add(next.key);
+      }
+    }
+    this.refreshCommandLimits(affected);
   }
   async startRun(input: StartRunInput) {
     if (this.shuttingDown) throw new HttpError(503, "Backend is shutting down");
@@ -145,8 +183,8 @@ export class WorkflowRunnerService {
       workflowId: workflow._id, workflowSnapshot: graph, status: "await", revision: 0,
       workingDir: fileStorageService.relativeFromAbsolute(dirs.runDir),
       inputFiles: prepared.flatMap((item) => item.inputFiles), outputFiles: [], steps: aggregateSteps(items), items, params: input.params });
-    for (const item of prepared) this.launch({ runId, userId: input.userId, workflowId: input.workflowId,
-      item, attemptId: items[item.index].attemptId!, graph, order, startIndex: 0, previousSteps: [], outputs: [] });
+    this.launchBatch(prepared.map((item) => ({ runId, userId: input.userId, workflowId: input.workflowId,
+      item, attemptId: items[item.index].attemptId!, graph, order, startIndex: 0, previousSteps: [], outputs: [] })));
     return this.readRun(input.userId, runId);
   }
   async cancelRun(userId: string, runId: string, itemIds?: string[]) {
@@ -193,7 +231,7 @@ export class WorkflowRunnerService {
           workingDir: run.workingDir, steps: run.steps, inputFiles: run.inputFiles, outputFiles: run.outputFiles }];
       }
       const ids = [...new Set(itemIds || (itemId ? [itemId] : run.items.filter((item) => ["failed", "cancelled"].includes(item.status)).map((item) => item.itemId)))];
-      const launch: Array<Omit<Execution, "controller" | "done">> = [];
+      const launch: ExecutionInput[] = [];
       for (const id of ids) {
         const item = run.items.find((value) => value.itemId === id);
         try {
@@ -261,19 +299,40 @@ export class WorkflowRunnerService {
         delete run.finishedAt; delete run.errorMessage;
         await this.persist(run, acceptedItemIds);
         // Register every context before releasing the admission lock.
-        for (const input of launch) this.launch(input);
+        this.launchBatch(launch);
       }
     });
     return { run: await this.readRun(userId, runId), acceptedItemIds, skipped,
       ...(warnings.length ? { warnings } : {}) };
   }
-  private launch(input: Omit<Execution, "controller" | "done">) {
-    const execution: Execution = { ...input, controller: new AbortController(), done: Promise.resolve() };
-    if (this.shuttingDown) execution.controller.abort(new Error("Backend stopped; rerun to continue"));
-    this.executions.set(this.key(input.runId, input.item.itemId), execution);
-    execution.done = this.executeItem(execution).catch((error) => console.error("Execution persistence failed", error)).finally(() => {
-      if (this.executions.get(this.key(input.runId, input.item.itemId)) === execution) this.executions.delete(this.key(input.runId, input.item.itemId));
+  private launchBatch(inputs: ExecutionInput[]) {
+    const affected = new Set<string>();
+    const executions = inputs.map((input): Execution => {
+      const latest = this.workflowLimits.get(JSON.stringify([input.userId, input.workflowId]))?.nodes;
+      const commandLimits = new Map<string, CommandLimit>();
+      for (const node of input.order.slice(input.startIndex)) {
+        if (node.type === "fileInput") continue;
+        const key = this.commandKey(input.userId, node);
+        const current = latest?.get(node.id);
+        const limit = current?.key === key ? current.limit : node.toolConfig.maxConcurrent ?? 1;
+        commandLimits.set(node.id, { key, limit });
+        affected.add(key);
+      }
+      const execution: Execution = { ...input, controller: new AbortController(), done: Promise.resolve(), commandLimits };
+      if (this.shuttingDown) execution.controller.abort(new Error("Backend stopped; rerun to continue"));
+      this.executions.set(this.key(input.runId, input.item.itemId), execution);
+      return execution;
     });
+
+    this.refreshCommandLimits(affected);
+    for (const execution of executions) {
+      execution.done = this.executeItem(execution).catch((error) => console.error("Execution persistence failed", error)).finally(() => {
+        const key = this.key(execution.runId, execution.item.itemId);
+        if (this.executions.get(key) !== execution) return;
+        this.executions.delete(key);
+        this.refreshCommandLimits(new Set([...execution.commandLimits.values()].map(({ key }) => key)));
+      });
+    }
   }
   private async changeItem(execution: Execution, change: (item: RunItem) => void) {
     return this.mutate(execution.userId, execution.runId, execution.item.itemId, execution.attemptId, (_run, item) => {
@@ -310,8 +369,8 @@ export class WorkflowRunnerService {
           nodeOutputs.set(node.id, outputs);
           continue;
         }
-        await this.changeItem(execution, (current) => { current.status = "await"; current.waitReason = `Waiting for ${node.label}`; });
-        const release = await executionScheduler.acquire(`${userId}:${execution.workflowId}:${node.id}`, controller.signal);
+        await this.changeItem(execution, (current) => { current.status = "await"; current.waitReason = `Waiting for a ${node.toolConfig.bin.trim()} slot`; });
+        const release = await executionScheduler.acquire(this.commandKey(userId, node), controller.signal);
         try {
           controller.signal.throwIfAborted();
           const inputs = this.resolveNodeInputs(node, graph.edges, nodeOutputs, files, texts);
@@ -351,7 +410,7 @@ export class WorkflowRunnerService {
     const scope = { inputs: inputs.templateByName, outputs: outputs.absoluteByName,
       params: { ...(node.defaultParams || {}), ...(await this.readRun(userId, runId)).params },
       runDir: item.dirs.runDir, inputDir: item.dirs.inputDir, outputDir: item.dirs.outputDir, tempDir: item.dirs.tempDir };
-    const bin = this.resolveTemplate(node.toolConfig.bin, scope, node.label);
+    const bin = this.resolveTemplate(node.toolConfig.bin.trim(), scope, node.label);
     const args = node.toolConfig.args.map((arg) => this.resolveTemplate(arg, scope, node.label));
     const env = Object.fromEntries(Object.entries(node.toolConfig.env || {}).map(([key, value]) => [key, this.resolveTemplate(value, scope, node.label)]));
     const cwd = node.toolConfig.workingDir ? path.resolve(this.resolveTemplate(node.toolConfig.workingDir, scope, node.label)) : process.cwd();

@@ -9,6 +9,11 @@ export class ExecutionScheduler {
     while (pool.active < pool.limit && pool.queue.length) pool.queue.shift()!();
   }
 
+  removeIdlePool(key: string) {
+    const pool = this.pools.get(key);
+    if (pool && pool.active === 0 && pool.queue.length === 0) this.pools.delete(key);
+  }
+
   acquire(key: string, signal: AbortSignal): Promise<() => void> {
     if (signal.aborted) return Promise.reject(signal.reason);
     const pool = this.pools.get(key) || { active: 0, limit: 1, queue: [] };

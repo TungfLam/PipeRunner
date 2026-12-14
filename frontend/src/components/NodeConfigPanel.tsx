@@ -384,7 +384,7 @@ export function NodeConfigPanel({ node, step, logs, readOnly = false, onClose, o
               }
               size="small"
               fullWidth
-              helperText="Per-tool batch limit."
+              helperText="Active runs with the same Command share the lowest limit."
             />
           </>
         )}
