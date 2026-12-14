@@ -71,7 +71,13 @@ export interface RunInputValue {
   value: string;
 }
 
+export interface ExportCopy {
+  path: string;
+  fingerprint: string;
+}
+
 export interface RunStep {
+  exportCopies?: ExportCopy[];
   attemptId?: string;
   nodeId: string;
   label: string;
@@ -88,6 +94,8 @@ export interface RunStep {
 }
 
 export interface RunItem {
+  pendingRewindNodeId?: string;
+  archivedLogs?: { nodeId: string; label: string; logPath: string }[];
   attemptId?: string;
   waitReason?: string;
   cancelRequestedAt?: Date;

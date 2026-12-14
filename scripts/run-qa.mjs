@@ -165,6 +165,99 @@ try {
     assert.equal(incremental.log, "");
   });
 
+  let rewindFixture;
+  await test("Rewind preserves earlier results and deletes only selected outputs and verified copies", async () => {
+    const gate = path.join(data, "allow-step-d");
+    const nodes = ["A", "B", "C", "D"].map((id) => {
+      const node = tool(id);
+      node.outputs[0].autoDownload = true;
+      if (id === "D") node.toolConfig.args[1] = `
+        const fs = require("fs");
+        const out = process.argv[3];
+        fs.writeFileSync(out, "partial D");
+        const timer = setInterval(() => {
+          if (!fs.existsSync(${JSON.stringify(gate)})) return;
+          clearInterval(timer);
+          fs.writeFileSync(out, "finished D");
+        }, 20);
+      `;
+      return node;
+    });
+    const edges = nodes.slice(1).map((node, index) => ({
+      id: node.id, source: nodes[index].id, target: node.id, sourceHandle: "result", targetHandle: "value"
+    }));
+    const flow = await createWorkflow(nodes, edges);
+    const exportRoot = path.join(data, "rewind-exports");
+    for (const [index, node] of nodes.entries()) {
+      await fs.rm(gate, { force: true });
+      const run = (await request(`/workflows/${flow._id}/runs`, {
+        textInputs: { value: ["input"] }, params: { delay: 20 }, exportRoot
+      }, token, "POST", 201)).run;
+      await waitFor(async () => {
+        const relative = (await read(run._id)).items[0].steps[3].outputs?.result;
+        return relative && await fs.access(path.join(data, relative)).then(() => true, () => false);
+      }, "partial D output");
+      const cancelled = (await request(`/runs/${run._id}/cancel`, {}, token)).run.items[0];
+      const changedCopy = cancelled.steps[2].exportCopies[0].path;
+      if (index === 1) {
+        await fs.writeFile(changedCopy, "user changed");
+        const blockedOutput = path.join(data, cancelled.steps[2].outputs.result);
+        await fs.unlink(blockedOutput);
+        await fs.mkdir(blockedOutput);
+        const failed = await request(`/runs/${run._id}/rerun`, {
+          itemId: cancelled.itemId, nodeId: "B", mode: "rewind", expectedAttemptId: cancelled.attemptId
+        }, token);
+        assert.equal(failed.acceptedItemIds.length, 0);
+        assert.equal(failed.run.items[0].pendingRewindNodeId, "B");
+        assert.equal(failed.run.items[0].status, "cancelled");
+        await stopBackend("SIGKILL"); await startBackend();
+        assert.equal((await read(run._id)).items[0].pendingRewindNodeId, "B");
+        const quick = await request(`/runs/${run._id}/rerun`, { itemId: cancelled.itemId }, token);
+        assert.equal(quick.acceptedItemIds.length, 0);
+        await fs.rmdir(blockedOutput);
+      }
+      await fs.writeFile(gate, "");
+      const rewind = { itemId: cancelled.itemId, nodeId: node.id, mode: "rewind", expectedAttemptId: cancelled.attemptId };
+      const result = await request(`/runs/${run._id}/rerun`, rewind, token);
+      assert.deepEqual(result.acceptedItemIds, [cancelled.itemId]);
+      const stale = await request(`/runs/${run._id}/rerun`, rewind, token);
+      assert.equal(stale.acceptedItemIds.length, 0);
+      const final = (await finished(run._id)).items[0];
+      assert.equal(final.status, "success");
+      assert.equal(final.pendingRewindNodeId, undefined);
+      for (const [stepIndex, step] of cancelled.steps.entries()) {
+        const kept = stepIndex < index;
+        assert.equal(final.steps[stepIndex].outputs.result === step.outputs.result, kept);
+        if (kept) await fs.access(path.join(data, step.outputs.result));
+        else {
+          await assert.rejects(fs.access(path.join(data, step.outputs.result)), { code: "ENOENT" });
+          assert.ok(final.archivedLogs.some((log) => log.logPath === step.logPath));
+        }
+        await fs.access(path.join(data, step.logPath));
+        for (const copy of step.exportCopies || []) {
+          if (kept) await fs.access(copy.path);
+          else if (index === 1 && copy.path === changedCopy) {
+            assert.equal(await fs.readFile(copy.path, "utf8"), "user changed");
+            assert.ok(result.warnings.some((warning) => warning.includes(copy.path)));
+          } else {
+            // Rerun may recreate a verified export under the same name.
+            assert.notEqual(final.steps[stepIndex].exportCopies[0].fingerprint, copy.fingerprint);
+          }
+        }
+      }
+      if (index === 3) {
+        await fs.rm(gate, { force: true });
+        const fresh = (await request(`/workflows/${flow._id}/runs`, {
+          textInputs: { value: ["browser rewind"] }, params: { delay: 20 }
+        }, token, "POST", 201)).run;
+        await waitFor(async () => (await read(fresh._id)).items[0].steps[3].status === "running", "browser D running");
+        await request(`/runs/${fresh._id}/cancel`, {}, token);
+        await fs.writeFile(gate, "");
+        rewindFixture = fresh;
+      }
+    }
+  });
+
   await test("Missing previous outputs reject rerun without changing job state", async () => {
     const flow = await createWorkflow([tool("A"), tool("B", 1, true)], [{ id: "ab", source: "A", target: "B", sourceHandle: "result", targetHandle: "value" }]);
     await fs.writeFile(failMarker, "fail");
@@ -279,6 +372,23 @@ try {
   }, auth);
   const page = await context.newPage();
   const errors = []; page.on("pageerror", (error) => errors.push(error.message));
+
+  await test("Browser: cancelled job can use the keyboard to rewind from D to B", async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${web}/runs/${rewindFixture._id}`);
+    await page.getByRole("button", { name: "Rerun from step for job 1" }).click();
+    const dialog = page.getByRole("dialog");
+    const slider = dialog.getByRole("slider", { name: "Starting step" });
+    assert.equal(await slider.getAttribute("aria-valuetext"), "Tool D");
+    await slider.press("ArrowLeft");
+    await slider.press("ArrowLeft");
+    await dialog.getByText("Keep Tool A.", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "Rerun from Tool B", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByText("Queued for rerun: 1 job(s).", { exact: true }).waitFor();
+    assert.equal((await finished(rewindFixture._id)).status, "success");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+  });
 
   await test("Browser: both input types show the same root field and export into numbered folders", async () => {
     for (const type of ["text", "file"]) {

@@ -25,8 +25,12 @@ const bulkDeleteRunsSchema = z.object({
 const rerunBodySchema = z.object({
   itemId: z.string().min(1).max(255).optional(),
   itemIds: z.array(z.string().min(1).max(255)).min(1).max(10000).optional(),
-  nodeId: z.string().min(1).max(255).optional()
-}).refine((body) => !(body.itemId && body.itemIds), "Use itemId or itemIds, not both");
+  nodeId: z.string().min(1).max(255).optional(),
+  mode: z.literal("rewind").optional(),
+  expectedAttemptId: z.string().max(255).nullable().optional()
+}).refine((body) => !(body.itemId && body.itemIds), "Use itemId or itemIds, not both")
+  .refine((body) => !body.mode || (!!body.itemId && !!body.nodeId && body.expectedAttemptId !== undefined),
+    "Rewind requires one job, a step and the current attempt");
 
 const cancelBodySchema = z.object({ itemIds: z.array(z.string().min(1).max(255)).min(1).max(10000).optional() });
 
@@ -101,7 +105,8 @@ export const cancelRun = asyncHandler<AuthenticatedRequest>(async (req, res: Res
 
 export const rerunRunFromStep = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
   const body = rerunBodySchema.parse(req.body || {});
-  res.json(await workflowRunnerService.rerunFromNode(req.user.id, req.params.runId, body.nodeId, body.itemId, body.itemIds));
+  res.json(await workflowRunnerService.rerunFromNode(req.user.id, req.params.runId, body.nodeId, body.itemId, body.itemIds,
+    body.mode ? { expectedAttemptId: body.expectedAttemptId ?? null } : undefined));
 });
 
 export const bulkDeleteRuns = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
@@ -192,7 +197,7 @@ export const downloadRunFile = asyncHandler<AuthenticatedRequest>(async (req, re
   const run = await RunModel.findOne({
     _id: req.params.runId,
     userId: req.user.id,
-    $or: [{ "inputFiles.relativePath": relativePath }, { "outputFiles.relativePath": relativePath }, { "steps.logPath": relativePath }, { "items.steps.logPath": relativePath }]
+    $or: [{ "inputFiles.relativePath": relativePath }, { "outputFiles.relativePath": relativePath }, { "steps.logPath": relativePath }, { "items.steps.logPath": relativePath }, { "items.archivedLogs.logPath": relativePath }]
   }).lean();
   if (!run) {
     throw new HttpError(404, "Run file not found");

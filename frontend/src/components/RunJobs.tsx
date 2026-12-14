@@ -10,11 +10,12 @@ import Typography from "@mui/material/Typography";
 import type { WorkflowRunItem } from "../types/domain";
 import { statusColor } from "../utils/status";
 
-const ROW_HEIGHT = 112;
+const ROW_HEIGHT = 124;
 
-export default memo(function RunJobs({ items, selectedId, checked, pending, onSelect, onChecked, onCancel, onRerun }: {
+export default memo(function RunJobs({ items, selectedId, checked, pending, onSelect, onChecked, onCancel, onRerun, onRewind }: {
   items: WorkflowRunItem[]; selectedId?: string; checked: Set<string>; pending: boolean;
   onSelect: (id: string) => void; onChecked: (ids: string[]) => void;
+  onRewind: (item: WorkflowRunItem) => void;
   onCancel: (ids: string[]) => void; onRerun: (ids: string[]) => void;
 }) {
   const [search, setSearch] = useState("");
@@ -68,11 +69,19 @@ export default memo(function RunJobs({ items, selectedId, checked, pending, onSe
               <Typography variant="caption" color={item.errorMessage ? "error" : "text.secondary"} noWrap title={item.errorMessage || item.waitReason} sx={{ flex: 1 }}>
                 {item.errorMessage || item.waitReason || `${item.steps.filter((step) => step.status === "success").length}/${item.steps.length} steps complete`}
               </Typography>
-              <Button size="small" color={active ? "error" : "primary"} disabled={pending || !!item.cancelRequestedAt || (!active && !["failed", "cancelled"].includes(item.status))}
+              <Button size="small" color={active ? "error" : "primary"} disabled={pending || !!item.pendingRewindNodeId || !!item.cancelRequestedAt || (!active && !["failed", "cancelled"].includes(item.status))}
                 aria-label={`${active ? "Cancel" : "Rerun"} job ${item.index + 1}`} onClick={(event) => { event.stopPropagation(); active ? onCancel([item.itemId]) : onRerun([item.itemId]); }}>
                 {active ? "Cancel" : "Rerun"}
               </Button>
             </Stack>
+            {item.status === "cancelled" && !item.cancelRequestedAt && !!item.steps.length && (
+              <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+                <Button size="small" disabled={pending} aria-label={`Rerun from step for job ${item.index + 1}`}
+                  onClick={(event) => { event.stopPropagation(); onRewind(item); }}>
+                  Rerun from step…
+                </Button>
+              </Box>
+            )}
           </Box>;
         })}
       </Box>

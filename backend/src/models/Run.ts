@@ -31,6 +31,7 @@ const runStepSchema = new Schema(
     inputs: { type: Schema.Types.Mixed, default: {} },
     outputs: { type: Schema.Types.Mixed, default: {} },
     logPath: { type: String },
+    exportCopies: { type: [{ _id: false, path: String, fingerprint: String }], default: undefined },
     errorMessage: { type: String }
   },
   { _id: false }
@@ -50,6 +51,8 @@ const runItemSchema = new Schema(
     itemId: { type: String, required: true },
     attemptId: { type: String },
     waitReason: { type: String },
+    pendingRewindNodeId: { type: String },
+    archivedLogs: { type: [{ _id: false, nodeId: String, label: String, logPath: String }], default: undefined },
     cancelRequestedAt: { type: Date },
     process: { type: Schema.Types.Mixed },
     index: { type: Number, required: true },

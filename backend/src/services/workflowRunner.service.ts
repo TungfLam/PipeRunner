@@ -17,6 +17,7 @@ import { fileStorageService, sanitizeFileName } from "./fileStorage.service";
 import { socketService } from "./socket.service";
 import { executionScheduler } from "./executionScheduler";
 import { aggregateStatus, aggregateSteps, isActiveStatus, recoverRun } from "./runState";
+import { fileFingerprint, removeRewindFiles } from "./rewindFiles";
 import { runSupervisedCommand, stopOwnedProcess } from "./processRunner";
 
 interface StartRunInput {
@@ -174,9 +175,11 @@ export class WorkflowRunnerService {
     await Promise.all(contexts.map((execution) => execution.done));
     return { run: await this.readRun(userId, runId), acceptedItemIds, skipped };
   }
-  async rerunFromNode(userId: string, runId: string, nodeId?: string, itemId?: string, itemIds?: string[]) {
+  async rerunFromNode(userId: string, runId: string, nodeId?: string, itemId?: string, itemIds?: string[],
+    rewind?: { expectedAttemptId: string | null }) {
     if (this.shuttingDown) throw new HttpError(503, "Backend is shutting down");
     const acceptedItemIds: string[] = [];
+    const warnings: string[] = [];
     const skipped: BatchResult["skipped"] = [];
     await this.locked(runId, async () => {
       const run = await this.readRun(userId, runId);
@@ -196,9 +199,17 @@ export class WorkflowRunnerService {
         try {
           if (!item) throw new Error("not_found");
           if (!["failed", "cancelled"].includes(item.status) || this.executions.has(this.key(runId, id))) throw new Error("job_is_active_or_not_rerunnable");
+          if (rewind && (item.status !== "cancelled" || (item.attemptId ?? null) !== rewind.expectedAttemptId)) {
+            throw new Error("This job has changed. Refresh and choose a step again.");
+          }
+          if (item.pendingRewindNodeId && (!rewind || item.pendingRewindNodeId !== nodeId)) {
+            throw new Error("Resume the pending cleanup from its original step.");
+          }
           if (!item.workingDir) throw new Error("Job has no working directory");
           const byNode = new Map(item.steps.map((step) => [step.nodeId, step]));
-          if (!run.workflowSnapshot && (order.length !== item.steps.length || order.some((node) => !byNode.has(node.id)))) {
+          const stepsMatch = order.length === item.steps.length && order.every((node, index) =>
+            rewind ? item.steps[index]?.nodeId === node.id : byNode.has(node.id));
+          if ((rewind || !run.workflowSnapshot) && !stepsMatch) {
             throw new Error("Workflow structure changed; restore the original workflow or start a new run");
           }
           const blocked = order.findIndex((node) => byNode.get(node.id)?.status !== "success");
@@ -226,6 +237,16 @@ export class WorkflowRunnerService {
           const previousSteps = item.steps;
           const retainedPaths = new Set(order.slice(0, startIndex).flatMap((node) => Object.values(byNode.get(node.id)?.outputs || {})));
           const outputs = (item.outputFiles || []).filter((file) => retainedPaths.has(file.relativePath));
+          if (rewind) {
+            const discarded = order.slice(startIndex).map((node) => ({ node, step: byNode.get(node.id)! }));
+            item.pendingRewindNodeId = nodeId;
+            run.workflowSnapshot ||= graph;
+            await this.persist(run, [id]);
+            warnings.push(...await removeRewindFiles(userId, item, retainedPaths, discarded));
+            item.archivedLogs = [...(item.archivedLogs || []), ...discarded.flatMap(({ step }) =>
+              step.logPath ? [{ nodeId: step.nodeId, label: step.label, logPath: step.logPath }] : [])];
+            delete item.pendingRewindNodeId;
+          }
           item.steps = order.map((node, index) => index < startIndex ? byNode.get(node.id)! : { nodeId: node.id, label: node.label, status: "await", attemptId });
           Object.assign(item, { status: "await", attemptId, outputFiles: outputs });
           delete item.startedAt; delete item.finishedAt; delete item.errorMessage; delete item.cancelRequestedAt; delete item.waitReason; delete item.process;
@@ -243,7 +264,8 @@ export class WorkflowRunnerService {
         for (const input of launch) this.launch(input);
       }
     });
-    return { run: await this.readRun(userId, runId), acceptedItemIds, skipped };
+    return { run: await this.readRun(userId, runId), acceptedItemIds, skipped,
+      ...(warnings.length ? { warnings } : {}) };
   }
   private launch(input: Omit<Execution, "controller" | "done">) {
     const execution: Execution = { ...input, controller: new AbortController(), done: Promise.resolve() };
@@ -282,7 +304,7 @@ export class WorkflowRunnerService {
         if (node.type === "fileInput") {
           const outputs = this.resolveInputNode(node, files, texts);
           await this.copyAutoDownloadFiles({ runId, userId, itemId: item.itemId, node, exportDir: item.exportDir,
-            resolvedInputs: { stepByName: {}, templateByName: {} }, resolvedOutputs: { relativeByName: outputs.stepByName, absoluteByName: outputs.templateByName } });
+            execution, stepIndex: index, resolvedInputs: { stepByName: {}, templateByName: {} }, resolvedOutputs: { relativeByName: outputs.stepByName, absoluteByName: outputs.templateByName } });
           controller.signal.throwIfAborted();
           await this.changeItem(execution, (current) => Object.assign(current.steps[index], { status: "success", startedAt: new Date(), finishedAt: new Date(), outputs: outputs.stepByName }));
           nodeOutputs.set(node.id, outputs);
@@ -364,7 +386,7 @@ export class WorkflowRunnerService {
       throw error;
     } finally { log.end(); await completion; notify(); }
     await this.copyAutoDownloadFiles({ runId, userId, itemId: item.itemId, node, exportDir: item.exportDir,
-      resolvedInputs: inputs, resolvedOutputs: outputs, logPath });
+      execution, stepIndex: index, resolvedInputs: inputs, resolvedOutputs: outputs, logPath });
     controller.signal.throwIfAborted();
     await this.changeItem(execution, (current) => { delete current.process; });
   }
@@ -658,6 +680,8 @@ export class WorkflowRunnerService {
   }
 
   private async copyAutoDownloadFiles(input: {
+    execution: Execution;
+    stepIndex: number;
     runId: string;
     userId: string;
     itemId: string;
@@ -701,8 +725,8 @@ export class WorkflowRunnerService {
       throw new Error(`Auto download folder must be an absolute path: ${exportDir}`);
     }
 
-    const targetDir = path.resolve(exportDir);
-    await fs.mkdir(targetDir, { recursive: true });
+    await fs.mkdir(exportDir, { recursive: true });
+    const targetDir = await fs.realpath(exportDir);
 
     for (const candidate of candidates) {
       if (path.isAbsolute(candidate.relativePath)) {
@@ -714,8 +738,12 @@ export class WorkflowRunnerService {
       if (!sourceStat.isFile()) {
         continue;
       }
-      const destinationPath = await this.nextAvailableExportPath(targetDir, path.basename(sourcePath));
-      await fs.copyFile(sourcePath, destinationPath);
+      const destinationPath = await this.copyToAvailableExportPath(targetDir, sourcePath);
+      const stat = await fs.lstat(destinationPath);
+      await this.changeItem(input.execution, (item) => {
+        const step = item.steps[input.stepIndex];
+        (step.exportCopies ||= []).push({ path: destinationPath, fingerprint: fileFingerprint(stat) });
+      });
       await this.emitStepLog({
         runId: input.runId,
         itemId: input.itemId,
@@ -727,16 +755,17 @@ export class WorkflowRunnerService {
     }
   }
 
-  private async nextAvailableExportPath(targetDir: string, fileName: string) {
-    const safeName = sanitizeFileName(fileName);
+  private async copyToAvailableExportPath(targetDir: string, sourcePath: string) {
+    const safeName = sanitizeFileName(path.basename(sourcePath));
     const parsed = path.parse(safeName);
     for (let index = 0; index < 10_000; index += 1) {
       const candidateName = index === 0 ? safeName : `${parsed.name}_${index + 1}${parsed.ext}`;
       const candidatePath = path.join(targetDir, candidateName);
       try {
-        await fs.access(candidatePath, fsSync.constants.F_OK);
-      } catch {
+        await fs.copyFile(sourcePath, candidatePath, fsSync.constants.COPYFILE_EXCL);
         return candidatePath;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
     }
     throw new Error(`Unable to find available export file name for ${safeName}`);

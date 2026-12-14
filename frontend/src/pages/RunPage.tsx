@@ -16,20 +16,21 @@ import RefreshIcon from "@mui/icons-material/Refresh";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import StopCircleOutlinedIcon from "@mui/icons-material/StopCircleOutlined";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
-import { api } from "../api/client";
+import { api, downloadRelativeFile } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { RewindJobDialog } from "../components/RewindJobDialog";
 import RunJobs from "../components/RunJobs";
 import RunLogs from "../components/RunLogs";
 import { useRunLive } from "../hooks/useRunLive";
 import { useAuthStore } from "../stores/authStore";
-import type { Workflow, WorkflowRun } from "../types/domain";
+import type { Workflow, WorkflowRun, WorkflowRunItem } from "../types/domain";
 import { statusColor } from "../utils/status";
 
 const RunGraph = lazy(() => import("../components/RunGraph"));
 const RunFiles = lazy(() => import("../components/RunFiles"));
 const active = (status: string) => ["await", "running"].includes(status);
 const rerunnable = (status: string) => ["failed", "cancelled"].includes(status);
-interface ActionResult { run: WorkflowRun; acceptedItemIds: string[]; skipped: Array<{ itemId: string; reason: string }> }
+interface ActionResult { run: WorkflowRun; acceptedItemIds: string[]; skipped: Array<{ itemId: string; reason: string }>; warnings?: string[] }
 
 function duration(start?: string, finish?: string) {
   if (!start) return "—";
@@ -45,6 +46,8 @@ export function RunPage() {
   const { query, socket, connected } = useRunLive(runId, token);
   const run = query.data;
   const [selectedId, setSelectedId] = useState<string>();
+  const [rewindTarget, setRewindTarget] = useState<{ itemId: string; expectedAttemptId: string | null }>();
+  const [rewindError, setRewindError] = useState<string>();
   const [nodeId, setNodeId] = useState<string>();
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [tab, setTab] = useState(0);
@@ -57,6 +60,7 @@ export function RunPage() {
   });
   const workflow = run?.workflowSnapshot || workflowQuery.data;
   const items = run?.items || [];
+  const rewindItem = items.find((item) => item.itemId === rewindTarget?.itemId);
   const selected = items.find((item) => item.itemId === selectedId) || items[0];
   const steps = selected?.steps || run?.steps || [];
   const step = steps.find((step) => step.nodeId === nodeId) || steps.find((step) => step.status === "running") ||
@@ -67,30 +71,48 @@ export function RunPage() {
     for (const item of items) result[item.status] = (result[item.status] || 0) + 1;
     return result;
   }, [items]);
-  useEffect(() => { setSelectedId(undefined); setNodeId(undefined); setCheckedIds([]); setTab(0); setNotice(undefined); }, [runId]);
+  useEffect(() => { setSelectedId(undefined); setNodeId(undefined); setCheckedIds([]); setTab(0); setNotice(undefined); setRewindTarget(undefined); }, [runId]);
   useEffect(() => {
     if (!selectedId && items.length) setSelectedId((items.find((item) => item.status === "running") || items.find((item) => item.status === "failed") || items[0]).itemId);
   }, [items, selectedId]);
   const select = useCallback((id: string) => { setSelectedId(id); setNodeId(undefined); }, []);
   const action = useMutation({
-    mutationFn: async (input: { type: "cancel" | "rerun"; itemIds?: string[]; nodeId?: string }) =>
-      (await api.post<ActionResult>(`/runs/${runId}/${input.type}`, { itemIds: input.itemIds, nodeId: input.nodeId })).data,
+    mutationFn: async (input: { type: "cancel" | "rerun"; itemIds?: string[]; nodeId?: string; rewind?: { itemId: string; expectedAttemptId: string | null } }) =>
+      (await api.post<ActionResult>(`/runs/${runId}/${input.type}`, input.rewind
+        ? { ...input.rewind, mode: "rewind", nodeId: input.nodeId }
+        : { itemIds: input.itemIds, nodeId: input.nodeId })).data,
     onSuccess: (result, input) => {
       client.setQueryData<WorkflowRun>(["run", runId], (old) => old && (old.revision || 0) > (result.run.revision || 0) ? old : result.run);
+      if (input.rewind) {
+        if (!result.acceptedItemIds.length) {
+          setRewindError(result.skipped[0]?.reason || "Unable to rerun from this step.");
+          return;
+        }
+        setRewindTarget(undefined);
+        setSelectedId(input.rewind.itemId);
+        setNodeId(input.nodeId);
+        setTab(0);
+      }
       setConfirmCancel(false);
-      setNotice({ warning: result.skipped.length > 0 || result.acceptedItemIds.length === 0,
-        text: `${input.type === "cancel" ? "Cancelled" : "Queued for rerun"}: ${result.acceptedItemIds.length} job(s).${result.skipped.length ? ` Skipped: ${result.skipped.map((item) => `${item.itemId}: ${item.reason}`).join("; ")}` : ""}` });
+      setNotice({ warning: !!result.warnings?.length || result.skipped.length > 0 || result.acceptedItemIds.length === 0,
+        text: `${input.type === "cancel" ? "Cancelled" : "Queued for rerun"}: ${result.acceptedItemIds.length} job(s).${result.skipped.length ? ` Skipped: ${result.skipped.map((item) => `${item.itemId}: ${item.reason}`).join("; ")}` : ""} ${result.warnings?.join(" ") || ""}`.trim() });
       void client.invalidateQueries({ queryKey: ["workflow-runs", run?.workflowId] });
     },
-    onError: (error: unknown) => {
+    onError: (error: unknown, input) => {
       const response = error as { response?: { data?: { message?: string } }; message?: string };
-      setNotice({ warning: true, text: response.response?.data?.message || response.message || "Action failed" });
+      const message = response.response?.data?.message || response.message || "Action failed";
+      if (input.rewind) setRewindError(message);
+      else setNotice({ warning: true, text: message });
     }
   });
   const cancel = useCallback((ids: string[]) => action.mutate({ type: "cancel", itemIds: ids }), [action.mutate]);
+  const openRewind = useCallback((item: WorkflowRunItem) => {
+    setRewindError(undefined);
+    setRewindTarget({ itemId: item.itemId, expectedAttemptId: item.attemptId ?? null });
+  }, []);
   const rerun = useCallback((ids: string[]) => action.mutate({ type: "rerun", itemIds: ids }), [action.mutate]);
   const selectedActive = items.filter((item) => checked.has(item.itemId) && active(item.status));
-  const selectedRetry = items.filter((item) => checked.has(item.itemId) && rerunnable(item.status));
+  const selectedRetry = items.filter((item) => checked.has(item.itemId) && rerunnable(item.status) && !item.pendingRewindNodeId);
   const completed = (counts.success || 0) + (counts.failed || 0) + (counts.cancelled || 0);
   if (query.isError && !run) return <Alert severity="error">Unable to load this run. <Button onClick={() => void query.refetch()}>Try again</Button></Alert>;
   if (!run) return <Stack alignItems="center" sx={{ p: 8 }}><CircularProgress /><Typography sx={{ mt: 2 }}>Loading run…</Typography></Stack>;
@@ -135,7 +157,7 @@ export function RunPage() {
     </Stack></Paper>}
     <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", lg: "360px minmax(0, 1fr)" }, gap: 2 }}>
       {!!items.length && <Paper variant="outlined" sx={{ overflow: "hidden", borderRadius: 2, alignSelf: "start" }}>
-        <RunJobs items={items} selectedId={selected?.itemId} checked={checked} pending={action.isPending} onSelect={select} onChecked={setCheckedIds} onCancel={cancel} onRerun={rerun} />
+        <RunJobs items={items} selectedId={selected?.itemId} checked={checked} pending={action.isPending} onSelect={select} onChecked={setCheckedIds} onCancel={cancel} onRerun={rerun} onRewind={openRewind} />
       </Paper>}
       <Paper variant="outlined" sx={{ minWidth: 0, borderRadius: 2, overflow: "hidden", gridColumn: items.length ? undefined : "1 / -1" }}>
         <Box sx={{ p: 2, borderBottom: "1px solid", borderColor: "divider" }}>
@@ -154,11 +176,16 @@ export function RunPage() {
               <Button color="inherit" onClick={() => setNodeId(current.nodeId)} sx={{ justifyContent: "flex-start", flex: 1, minWidth: 0 }}><Typography variant="body2" noWrap>{index + 1}. {current.label}</Typography></Button>
               <Typography variant="caption" color="text.secondary" sx={{ display: { xs: "none", sm: "block" } }}>{duration(current.startedAt, current.finishedAt)}</Typography>
               <Chip size="small" label={current.status} sx={{ color: statusColor(current.status), bgcolor: `${statusColor(current.status)}18` }} />
-              {selected && firstBlocked?.nodeId === current.nodeId && rerunnable(selected.status) && <Button size="small" disabled={action.isPending} onClick={() => action.mutate({ type: "rerun", itemIds: [selected.itemId], nodeId: current.nodeId })}>Rerun</Button>}
+              {selected && !selected.pendingRewindNodeId && firstBlocked?.nodeId === current.nodeId && rerunnable(selected.status) && <Button size="small" disabled={action.isPending} onClick={() => action.mutate({ type: "rerun", itemIds: [selected.itemId], nodeId: current.nodeId })}>Rerun</Button>}
             </Box>)}</Stack>
             {step?.errorMessage && <Alert severity={step.status === "failed" ? "error" : "warning"}>{step.errorMessage}</Alert>}
             {step?.command && <Box sx={{ p: 1.5, bgcolor: "action.hover", borderRadius: 1, minWidth: 0 }}><Typography variant="caption" color="text.secondary">COMMAND</Typography>
               <Typography component="pre" sx={{ m: 0, mt: 0.5, fontSize: 12, overflow: "auto", whiteSpace: "pre" }}>{[step.command, ...(step.args || [])].join(" ")}</Typography></Box>}
+            {!!selected?.archivedLogs?.length && <Box component="details">
+              <Box component="summary" sx={{ cursor: "pointer" }}>Previous step logs</Box>
+              {selected.archivedLogs.map((log, index) => <Button key={log.logPath} size="small"
+                onClick={() => void downloadRelativeFile(log.logPath)}>{log.label} · {index + 1}</Button>)}
+            </Box>}
             {step && <RunLogs runId={runId} itemId={selected?.itemId} step={step} socket={socket} connected={connected} />}
           </Stack>}
           {tab === 1 && <RunFiles key={selected?.itemId || runId} inputs={selected?.inputFiles || run.inputFiles} values={selected?.inputValues || []} outputs={selected?.outputFiles || run.outputFiles} />}
@@ -166,6 +193,11 @@ export function RunPage() {
         </Suspense></Box>
       </Paper>
     </Box>
+    {rewindItem && rewindTarget && <RewindJobDialog key={rewindItem.itemId} item={rewindItem} error={rewindError}
+      pending={action.isPending} onClose={() => setRewindTarget(undefined)} onConfirm={(nodeId) => {
+        setRewindError(undefined);
+        action.mutate({ type: "rerun", nodeId, rewind: rewindTarget });
+      }} />}
     <ConfirmDialog open={confirmCancel} title="Cancel all active jobs?" description={`Cancel ${counts.await + counts.running || (active(run.status) ? 1 : 0)} running or waiting job(s) in this run? Completed results are kept.`}
       confirmLabel="Cancel all" loading={action.isPending} onCancel={() => setConfirmCancel(false)} onConfirm={() => action.mutate({ type: "cancel" })} />
   </Stack>;
