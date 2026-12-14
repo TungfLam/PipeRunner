@@ -10,7 +10,7 @@ import IconButton from "@mui/material/IconButton";
 import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import type { Workflow, WorkflowInputDefinition } from "../types/domain";
@@ -29,6 +29,10 @@ export function RunDialog({ workflow, open, onClose }: Props) {
   const [paramsJson, setParamsJson] = useState("{}");
   const [error, setError] = useState("");
   const [running, setRunning] = useState(false);
+
+  useEffect(() => {
+    if (open) setExportRoot(workflow.defaultExportRoot ?? "");
+  }, [open, workflow._id, workflow.defaultExportRoot]);
 
   const addFile = (inputName: string, file?: File) => {
     if (!file) return;

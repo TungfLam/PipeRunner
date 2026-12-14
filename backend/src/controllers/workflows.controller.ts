@@ -13,6 +13,7 @@ import { workflowRunnerService } from "../services/workflowRunner.service";
 const workflowBaseSchema = z.object({
   name: z.string().min(1).max(160),
   description: z.string().max(3000).optional().default(""),
+  defaultExportRoot: z.string().trim().optional(),
   nodes: workflowGraphSchema.shape.nodes.optional().default([]),
   edges: workflowGraphSchema.shape.edges.optional().default([])
 });

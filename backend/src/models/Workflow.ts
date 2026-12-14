@@ -65,6 +65,7 @@ const workflowSchema = new Schema(
     projectId: { type: Schema.Types.ObjectId, ref: "Project", required: true, index: true },
     name: { type: String, required: true, trim: true },
     description: { type: String, default: "" },
+    defaultExportRoot: { type: String, default: "" },
     nodes: [workflowNodeSchema],
     edges: [workflowEdgeSchema]
   },

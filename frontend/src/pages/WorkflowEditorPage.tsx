@@ -162,6 +162,7 @@ export function WorkflowEditorPage() {
   });
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [defaultExportRoot, setDefaultExportRoot] = useState("");
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<ToolNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const nodeTypes = useMemo(() => ({ tool: ToolNode }), []);
@@ -176,6 +177,7 @@ export function WorkflowEditorPage() {
     const repairedWorkflow = repairWorkflowGraphHandles(workflowQuery.data);
     setName(repairedWorkflow.name);
     setDescription(repairedWorkflow.description || "");
+    setDefaultExportRoot(repairedWorkflow.defaultExportRoot ?? "");
     setNodes(toFlowNodes(repairedWorkflow));
     setEdges(toFlowEdges(repairedWorkflow));
   }, [workflowQuery.data?._id, setEdges, setNodes]);
@@ -202,6 +204,7 @@ export function WorkflowEditorPage() {
       const payload = {
         name,
         description,
+        defaultExportRoot: defaultExportRoot.trim(),
         nodes: repairedGraph.nodes,
         edges: repairedGraph.edges
       };
@@ -345,6 +348,7 @@ export function WorkflowEditorPage() {
     ...workflowQuery.data,
     name,
     description,
+    defaultExportRoot: defaultExportRoot.trim(),
     nodes: nodes.map((node) => ({ ...node.data.workflowNode, position: node.position })),
     edges: edges.map((edge) => ({
       id: edge.id,
@@ -358,20 +362,28 @@ export function WorkflowEditorPage() {
   return (
     <Stack spacing={2}>
       <Paper sx={{ p: 2 }} elevation={1}>
-        <Stack direction={{ xs: "column", lg: "row" }} spacing={1.5} alignItems={{ lg: "center" }}>
+        <Stack direction={{ xs: "column", lg: "row" }} spacing={1.5} useFlexGap flexWrap={{ lg: "wrap" }} alignItems={{ lg: "center" }}>
           <TextField
             label="Workflow name"
             value={name}
             onChange={(event) => setName(event.target.value)}
             size="small"
-            sx={{ minWidth: 260 }}
+            sx={{ minWidth: { lg: 180, xl: 260 } }}
           />
           <TextField
             label="Description"
             value={description}
             onChange={(event) => setDescription(event.target.value)}
             size="small"
-            sx={{ flexGrow: 1 }}
+            sx={{ flex: { lg: "1 1 120px" }, minWidth: { lg: 120 } }}
+          />
+          <TextField
+            label="Default auto download root folder"
+            placeholder="/home/user/Downloads/workflow-output"
+            value={defaultExportRoot}
+            onChange={(event) => setDefaultExportRoot(event.target.value)}
+            size="small"
+            sx={{ flex: { lg: "1.4 1 240px" }, minWidth: { lg: 210 } }}
           />
           <Button startIcon={<AddIcon />} variant="outlined" onClick={addTool}>
             Tool

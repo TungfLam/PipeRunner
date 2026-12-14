@@ -284,11 +284,25 @@ try {
     for (const type of ["text", "file"]) {
       const flow = exportFlows[type];
       const exportRoot = path.join(data, `browser-${type}-exports`);
-      await page.goto(`${web}/projects/${project._id}/workflows/${flow._id}`);
+      const editorUrl = `${web}/projects/${project._id}/workflows/${flow._id}`;
+      const defaultRoot = path.join(data, `browser-${type}-default`);
+      await page.goto(editorUrl);
+      const defaultField = page.getByRole("textbox", { name: "Default auto download root folder", exact: true });
+      assert.equal(await defaultField.inputValue(), "");
+      await defaultField.fill(defaultRoot);
+      const saved = page.waitForResponse((response) =>
+        response.request().method() === "PATCH" && response.url().endsWith(`/workflows/${flow._id}`));
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      assert.equal((await saved).status(), 200);
+      await page.reload();
+      await page.waitForFunction((expected) =>
+        document.querySelector('input[value="' + expected + '"]') !== null, defaultRoot);
+      assert.equal(await defaultField.inputValue(), defaultRoot);
       await page.getByRole("button", { name: "Run", exact: true }).click();
       const dialog = page.getByRole("dialog");
       const rootField = dialog.getByRole("textbox", { name: "Auto download root folder", exact: true });
       await rootField.waitFor();
+      assert.equal(await rootField.inputValue(), defaultRoot);
       await rootField.fill(exportRoot);
       if (type === "text") await dialog.getByRole("textbox", { name: "value *", exact: true }).fill("subtitle text");
       else await dialog.locator('input[type="file"]').setInputFiles({ name: "input.srt", mimeType: "text/plain", buffer: Buffer.from("subtitle file") });
@@ -304,6 +318,9 @@ try {
       assert.equal(run.status, "success");
       assert.equal(run.items[0].exportDir, path.join(exportRoot, "1"));
       await fs.access(path.join(exportRoot, "1", path.basename(run.items[0].outputFiles[0].relativePath)));
+      await page.goto(editorUrl);
+      await page.getByRole("button", { name: "Run", exact: true }).click();
+      assert.equal(await rootField.inputValue(), defaultRoot);
     }
   });
 

@@ -65,6 +65,7 @@ export interface WorkflowEdgeConfig {
 }
 
 export interface Workflow {
+  defaultExportRoot?: string;
   _id: string;
   userId: string;
   projectId: string;
