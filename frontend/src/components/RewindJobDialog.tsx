@@ -47,7 +47,7 @@ export function RewindJobDialog({ item, pending, error, onClose, onConfirm }: {
       </DialogContent>
       <DialogActions>
         <Button disabled={pending} onClick={onClose}>Close</Button>
-        <Button disabled={pending || !step || item.status !== "cancelled"} color="error" variant="contained"
+        <Button disabled={pending || !step || !["failed", "cancelled"].includes(item.status)} color="error" variant="contained"
           onClick={() => step && onConfirm(step.nodeId)}>
           {pending ? "Preparing rerun…" : `Rerun from ${step?.label || "step"}`}
         </Button>

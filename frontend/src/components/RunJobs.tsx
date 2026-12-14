@@ -55,6 +55,7 @@ export default memo(function RunJobs({ items, selectedId, checked, pending, onSe
       <Box sx={{ height: filtered.length * ROW_HEIGHT, position: "relative" }}>
         {visible.map((item, index) => {
           const active = ["await", "running"].includes(item.status);
+          const rerunnable = item.status === "failed" || item.status === "cancelled";
           return <Box key={item.itemId} data-testid="job-row" onClick={() => onSelect(item.itemId)} sx={{ position: "absolute", top: (from + index) * ROW_HEIGHT,
             height: ROW_HEIGHT, boxSizing: "border-box", width: "100%", p: 1.25, borderBottom: "1px solid", borderColor: "divider",
             bgcolor: selectedId === item.itemId ? "action.selected" : "transparent", borderLeft: "3px solid", borderLeftColor: selectedId === item.itemId ? "primary.main" : "transparent", cursor: "pointer" }}>
@@ -69,12 +70,12 @@ export default memo(function RunJobs({ items, selectedId, checked, pending, onSe
               <Typography variant="caption" color={item.errorMessage ? "error" : "text.secondary"} noWrap title={item.errorMessage || item.waitReason} sx={{ flex: 1 }}>
                 {item.errorMessage || item.waitReason || `${item.steps.filter((step) => step.status === "success").length}/${item.steps.length} steps complete`}
               </Typography>
-              <Button size="small" color={active ? "error" : "primary"} disabled={pending || !!item.pendingRewindNodeId || !!item.cancelRequestedAt || (!active && !["failed", "cancelled"].includes(item.status))}
+              <Button size="small" color={active ? "error" : "primary"} disabled={pending || !!item.pendingRewindNodeId || !!item.cancelRequestedAt || (!active && !rerunnable)}
                 aria-label={`${active ? "Cancel" : "Rerun"} job ${item.index + 1}`} onClick={(event) => { event.stopPropagation(); active ? onCancel([item.itemId]) : onRerun([item.itemId]); }}>
                 {active ? "Cancel" : "Rerun"}
               </Button>
             </Stack>
-            {item.status === "cancelled" && !item.cancelRequestedAt && !!item.steps.length && (
+            {rerunnable && !item.cancelRequestedAt && !!item.steps.length && (
               <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
                 <Button size="small" disabled={pending} aria-label={`Rerun from step for job ${item.index + 1}`}
                   onClick={(event) => { event.stopPropagation(); onRewind(item); }}>

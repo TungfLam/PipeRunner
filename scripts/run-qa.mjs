@@ -440,6 +440,25 @@ try {
     await page.setViewportSize({ width: 1440, height: 1000 });
   });
 
+  await test("Browser: failed job can rewind to an earlier successful step", async () => {
+    const flow = await createWorkflow([tool("A"), tool("B", 1, true)], [
+      { id: "ab", source: "A", target: "B", sourceHandle: "result", targetHandle: "value" }
+    ]);
+    await fs.writeFile(failMarker, "fail");
+    const run = await start(1, 50, flow._id);
+    const failed = await finished(run._id);
+    assert.equal(failed.status, "failed");
+    await fs.unlink(failMarker);
+    await page.goto(`${web}/runs/${run._id}`);
+    await page.getByRole("button", { name: "Rerun from step for job 1" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("slider", { name: "Starting step" }).press("Home");
+    await dialog.getByRole("button", { name: "Rerun from Tool A", exact: true }).click();
+    await page.getByText("Queued for rerun: 1 job(s).", { exact: true }).waitFor();
+    assert.equal((await finished(run._id)).status, "success");
+    await assert.rejects(fs.access(path.join(data, failed.items[0].steps[0].outputs.result)), { code: "ENOENT" });
+  });
+
   await test("Browser: both input types show the same root field and export into numbered folders", async () => {
     for (const type of ["text", "file"]) {
       const flow = exportFlows[type];

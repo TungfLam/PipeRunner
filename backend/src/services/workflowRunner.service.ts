@@ -237,7 +237,7 @@ export class WorkflowRunnerService {
         try {
           if (!item) throw new Error("not_found");
           if (!["failed", "cancelled"].includes(item.status) || this.executions.has(this.key(runId, id))) throw new Error("job_is_active_or_not_rerunnable");
-          if (rewind && (item.status !== "cancelled" || (item.attemptId ?? null) !== rewind.expectedAttemptId)) {
+          if (rewind && (item.attemptId ?? null) !== rewind.expectedAttemptId) {
             throw new Error("This job has changed. Refresh and choose a step again.");
           }
           if (item.pendingRewindNodeId && (!rewind || item.pendingRewindNodeId !== nodeId)) {
