@@ -185,6 +185,79 @@ try {
     await request(`/runs/${run._id}/logs?itemId=item_001&nodeId=A`, undefined, stranger.token, "GET", 404);
   });
 
+  const stopNodes = ["D", "E", "F", "G", "H"].map((id) => tool(id, 1, id === "F"));
+  stopNodes[2].outputs[0].autoDownload = true;
+  const stopEdges = stopNodes.slice(1).map((node, index) => ({
+    id: node.id, source: stopNodes[index].id, target: node.id, sourceHandle: "result", targetHandle: "value"
+  }));
+  const stopFlow = await createWorkflow(stopNodes, stopEdges);
+  const stopAfter = (run, item, nodeId, expected = 200, authToken = token) =>
+    request(`/runs/${run._id}/items/${item.itemId}/stop-after`,
+      { nodeId, expectedAttemptId: item.attemptId }, authToken, "PUT", expected);
+
+  await test("Scheduled stop while running or queued preserves target output and resumes at the next step", async () => {
+    const exportRoot = path.join(data, "scheduled-stop-exports");
+    const run = (await request(`/workflows/${stopFlow._id}/runs`, {
+      textInputs: { value: ["first", "second", "third"] }, params: { delay: 350 }, exportRoot
+    }, token, "POST", 201)).run;
+    const live = await waitFor(async () => {
+      const state = await read(run._id);
+      return state.items[0].steps[0].status === "running" && state;
+    }, "D running");
+    const [running, queued, sibling] = live.items;
+    assert.equal(queued.status, "await");
+    await stopAfter(run, running, "H", 409);
+    await stopAfter(run, running, "F", 404, stranger.token);
+    await stopAfter(run, running, "E");
+    await stopAfter(run, running, "F");
+    await stopAfter(run, queued, "F");
+    await stopAfter(run, sibling, "G");
+    await stopAfter(run, sibling, null);
+    const terminal = await finished(run._id);
+    assert.equal(terminal.items[2].status, "success");
+    for (const item of terminal.items.slice(0, 2)) {
+      assert.equal(item.status, "cancelled");
+      assert.equal(item.errorMessage, "Stopped after Tool F");
+      assert.equal(item.stopAfterNodeId, undefined);
+      assert.deepEqual(item.steps.map((step) => step.status), ["success", "success", "success", "cancelled", "cancelled"]);
+      assert.ok(item.steps.slice(3).every((step) => !step.startedAt && !step.logPath));
+      const f = item.steps[2];
+      await fs.access(path.join(data, f.outputs.result));
+      await fs.access(f.exportCopies[0].path);
+    }
+    await request(`/runs/${run._id}/rerun`, { itemId: running.itemId }, token);
+    await stopAfter(run, running, "G", 409);
+    const resumed = (await finished(run._id)).items[0];
+    assert.equal(resumed.status, "success");
+    assert.deepEqual(resumed.steps.slice(0, 3), terminal.items[0].steps.slice(0, 3));
+    assert.ok(resumed.steps.slice(3).every((step) => step.attemptId === resumed.attemptId));
+  });
+
+  await test("Scheduled stop is cleared on failure, immediate cancel and crash recovery", async () => {
+    await fs.writeFile(failMarker, "fail");
+    const run = await start(1, 100, stopFlow._id);
+    await stopAfter(run, run.items[0], "F");
+    const failed = (await finished(run._id)).items[0];
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.steps[2].status, "failed");
+    assert.equal(failed.stopAfterNodeId, undefined);
+    await fs.unlink(failMarker);
+
+    const cancelled = await start(1, 3000, stopFlow._id);
+    await stopAfter(cancelled, cancelled.items[0], "F");
+    const stopped = (await request(`/runs/${cancelled._id}/cancel`, {}, token)).run.items[0];
+    assert.equal(stopped.status, "cancelled");
+    assert.equal(stopped.stopAfterNodeId, undefined);
+
+    const crashed = await start(1, 3000, stopFlow._id);
+    await stopAfter(crashed, crashed.items[0], "F");
+    await stopBackend("SIGKILL");
+    await startBackend();
+    const recovered = (await read(crashed._id)).items[0];
+    assert.equal(recovered.status, "cancelled");
+    assert.equal(recovered.stopAfterNodeId, undefined);
+  });
+
   await test("Resume uses saved workflow and previous outputs; logs are isolated per attempt", async () => {
     const flow = await createWorkflow([tool("A"), tool("B", 1, true)], [{ id: "ab", source: "A", target: "B", sourceHandle: "result", targetHandle: "value" }]);
     await fs.writeFile(failMarker, "fail");
@@ -457,6 +530,29 @@ try {
     await page.getByText("Queued for rerun: 1 job(s).", { exact: true }).waitFor();
     assert.equal((await finished(run._id)).status, "success");
     await assert.rejects(fs.access(path.join(data, failed.items[0].steps[0].outputs.result)), { code: "ENOENT" });
+  });
+
+  await test("Browser: schedule, remove and schedule a stop using the step slider", async () => {
+    const run = await start(1, 1300, stopFlow._id);
+    await page.goto(`${web}/runs/${run._id}`);
+    const open = page.getByRole("button", { name: "Stop after step for job 1", exact: true });
+    const dialog = page.getByRole("dialog");
+    const slider = dialog.getByRole("slider", { name: "Stop after step", exact: true });
+    await open.click();
+    await slider.press("End");
+    await dialog.getByRole("button", { name: "Stop after Tool G", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByText("Will stop after Tool G", { exact: true }).first().waitFor();
+    await open.click();
+    await dialog.getByRole("button", { name: "Remove scheduled stop" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await open.click();
+    await slider.press("End");
+    await slider.press("ArrowLeft");
+    await dialog.getByRole("button", { name: "Stop after Tool F", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal((await finished(run._id)).items[0].errorMessage, "Stopped after Tool F");
+    await page.getByRole("button", { name: "Rerun from step for job 1", exact: true }).waitFor();
   });
 
   await test("Browser: both input types show the same root field and export into numbered folders", async () => {

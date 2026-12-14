@@ -103,6 +103,17 @@ export const cancelRun = asyncHandler<AuthenticatedRequest>(async (req, res: Res
   res.json(await workflowRunnerService.cancelRun(req.user.id, req.params.runId, body.itemIds));
 });
 
+const stopAfterBodySchema = z.object({
+  nodeId: z.string().min(1).max(255).nullable(),
+  expectedAttemptId: z.string().min(1).max(255).nullable()
+});
+
+export const setJobStopAfter = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+  const { nodeId, expectedAttemptId } = stopAfterBodySchema.parse(req.body);
+  const run = await workflowRunnerService.setJobStopAfter(req.user.id, req.params.runId, req.params.itemId, nodeId, expectedAttemptId);
+  res.json({ run });
+});
+
 export const rerunRunFromStep = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
   const body = rerunBodySchema.parse(req.body || {});
   res.json(await workflowRunnerService.rerunFromNode(req.user.id, req.params.runId, body.nodeId, body.itemId, body.itemIds,

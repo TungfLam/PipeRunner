@@ -94,6 +94,7 @@ export interface RunStep {
 }
 
 export interface RunItem {
+  stopAfterNodeId?: string;
   pendingRewindNodeId?: string;
   archivedLogs?: { nodeId: string; label: string; logPath: string }[];
   attemptId?: string;

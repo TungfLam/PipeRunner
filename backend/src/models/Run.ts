@@ -53,6 +53,7 @@ const runItemSchema = new Schema(
     waitReason: { type: String },
     pendingRewindNodeId: { type: String },
     archivedLogs: { type: [{ _id: false, nodeId: String, label: String, logPath: String }], default: undefined },
+    stopAfterNodeId: { type: String },
     cancelRequestedAt: { type: Date },
     process: { type: Schema.Types.Mixed },
     index: { type: Number, required: true },

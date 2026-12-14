@@ -187,6 +187,32 @@ export class WorkflowRunnerService {
       item, attemptId: items[item.index].attemptId!, graph, order, startIndex: 0, previousSteps: [], outputs: [] })));
     return this.readRun(input.userId, runId);
   }
+  async setJobStopAfter(userId: string, runId: string, itemId: string, nodeId: string | null, expectedAttemptId: string | null) {
+    return this.locked(runId, async () => {
+      const run = await this.readRun(userId, runId);
+      const item = run.items.find((candidate) => candidate.itemId === itemId);
+      if (!item) throw new HttpError(404, "Job not found");
+      const execution = this.executions.get(this.key(runId, itemId));
+      if ((item.attemptId ?? null) !== expectedAttemptId || !execution || execution.attemptId !== item.attemptId ||
+        execution.controller.signal.aborted || item.cancelRequestedAt || !["await", "running"].includes(item.status)) {
+        throw new HttpError(409, "This job is no longer active in the selected attempt.");
+      }
+      if (nodeId === null) {
+        delete item.stopAfterNodeId;
+      } else {
+        const target = item.steps.findIndex((step) => step.nodeId === nodeId);
+        const firstIncomplete = item.steps.findIndex((step) => step.status !== "success");
+        if (target === -1) throw new HttpError(400, "Step not found in this job.");
+        if (firstIncomplete === -1 || target < firstIncomplete || target >= item.steps.length - 1) {
+          throw new HttpError(409, "Choose a remaining step before the final step.");
+        }
+        item.stopAfterNodeId = nodeId;
+      }
+      await this.persist(run, [itemId]);
+      return run;
+    });
+  }
+
   async cancelRun(userId: string, runId: string, itemIds?: string[]) {
     const acceptedItemIds: string[] = [];
     const skipped: BatchResult["skipped"] = [];
@@ -198,6 +224,7 @@ export class WorkflowRunnerService {
         if (!isActiveStatus(item.status)) { skipped.push({ itemId, reason: "job_is_finished" }); continue; }
         acceptedItemIds.push(itemId);
         item.cancelRequestedAt = new Date();
+        delete item.stopAfterNodeId;
         const execution = this.executions.get(this.key(runId, itemId));
         if (execution) { contexts.push(execution); execution.controller.abort(new Error("Job cancelled")); }
         else {
@@ -287,6 +314,7 @@ export class WorkflowRunnerService {
           }
           item.steps = order.map((node, index) => index < startIndex ? byNode.get(node.id)! : { nodeId: node.id, label: node.label, status: "await", attemptId });
           Object.assign(item, { status: "await", attemptId, outputFiles: outputs });
+          delete item.stopAfterNodeId;
           delete item.startedAt; delete item.finishedAt; delete item.errorMessage; delete item.cancelRequestedAt; delete item.waitReason; delete item.process;
           acceptedItemIds.push(id);
           launch.push({ runId, userId, workflowId: String(run.workflowId), graph, order, attemptId, startIndex, previousSteps, outputs,
@@ -343,6 +371,30 @@ export class WorkflowRunnerService {
       change(item!);
     });
   }
+  private async completeStep(execution: Execution, index: number, result: Partial<RunStep>, outputFiles?: StoredFile[]) {
+    let stopped = false;
+    await this.changeItem(execution, (item) => {
+      const step = item.steps[index];
+      const finishedAt = new Date();
+      Object.assign(step, result, { status: "success", finishedAt });
+      if (outputFiles) item.outputFiles = outputFiles;
+      if (item.stopAfterNodeId !== step.nodeId || execution.controller.signal.aborted) return;
+
+      stopped = true;
+      item.status = "cancelled";
+      item.finishedAt = finishedAt;
+      item.errorMessage = `Stopped after ${step.label}`;
+      delete item.stopAfterNodeId;
+      delete item.waitReason;
+      delete item.process;
+      for (const remaining of item.steps.slice(index + 1)) {
+        remaining.status = "cancelled";
+        remaining.finishedAt = finishedAt;
+      }
+    });
+    return stopped;
+  }
+
   private async executeItem(execution: Execution) {
     const { item, order, graph, controller, runId, userId } = execution;
     const files = new Map(item.inputFiles.map((file) => [file.name, file.relativePath]));
@@ -365,7 +417,7 @@ export class WorkflowRunnerService {
           await this.copyAutoDownloadFiles({ runId, userId, itemId: item.itemId, node, exportDir: item.exportDir,
             execution, stepIndex: index, resolvedInputs: { stepByName: {}, templateByName: {} }, resolvedOutputs: { relativeByName: outputs.stepByName, absoluteByName: outputs.templateByName } });
           controller.signal.throwIfAborted();
-          await this.changeItem(execution, (current) => Object.assign(current.steps[index], { status: "success", startedAt: new Date(), finishedAt: new Date(), outputs: outputs.stepByName }));
+          if (await this.completeStep(execution, index, { startedAt: new Date(), outputs: outputs.stepByName })) return;
           nodeOutputs.set(node.id, outputs);
           continue;
         }
@@ -380,14 +432,12 @@ export class WorkflowRunnerService {
           const outputFiles = this.outputFilesForNode(node, outputs.relativeByName, item.itemId);
           for (const file of outputFiles) file.size = (await fs.stat(fileStorageService.resolveRelativePath(file.relativePath))).size;
           execution.outputs.push(...outputFiles);
-          await this.changeItem(execution, (current) => {
-            current.outputFiles = [...execution.outputs];
-            Object.assign(current.steps[index], { status: "success", finishedAt: new Date(), exitCode: 0 });
-          });
+          if (await this.completeStep(execution, index, { exitCode: 0 }, [...execution.outputs])) return;
         } finally { release(); }
       }
       controller.signal.throwIfAborted();
       await this.changeItem(execution, (current) => {
+        delete current.stopAfterNodeId;
         current.status = "success"; current.finishedAt = new Date(); delete current.waitReason; delete current.process; delete current.cancelRequestedAt;
       });
     } catch (error) {
@@ -395,6 +445,7 @@ export class WorkflowRunnerService {
       const status = cancelled ? "cancelled" : "failed";
       const message = (execution.failure || error) instanceof Error ? (execution.failure || error as Error).message : "Job failed";
       await this.changeItem(execution, (current) => {
+        delete current.stopAfterNodeId;
         current.status = status; current.finishedAt = new Date(); current.errorMessage = message;
         delete current.waitReason; delete current.process; delete current.cancelRequestedAt;
         current.steps = current.steps.map((step, index) => !isActiveStatus(step.status) ? step : {

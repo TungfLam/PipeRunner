@@ -37,7 +37,7 @@ export function recoverRun(run: { status: string; items?: RunItem[]; steps?: Run
   run.items = (run.items || []).map((item) => {
     const active = isActiveStatus(item.status);
     interrupted ||= active;
-    return { ...item, process: undefined, steps: normalize(item.steps, active),
+    return { ...item, process: undefined, stopAfterNodeId: undefined, steps: normalize(item.steps, active),
       ...(active ? { status: "cancelled" as const, finishedAt: now, waitReason: undefined,
         cancelRequestedAt: undefined, errorMessage: "Backend interrupted; rerun to continue" } : {}) };
   });

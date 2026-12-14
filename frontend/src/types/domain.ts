@@ -110,6 +110,7 @@ export interface RunStep {
 }
 
 export interface WorkflowRunItem {
+  stopAfterNodeId?: string;
   pendingRewindNodeId?: string;
   archivedLogs?: { nodeId: string; label: string; logPath: string }[];
   attemptId?: string;

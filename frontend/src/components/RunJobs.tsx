@@ -12,9 +12,10 @@ import { statusColor } from "../utils/status";
 
 const ROW_HEIGHT = 124;
 
-export default memo(function RunJobs({ items, selectedId, checked, pending, onSelect, onChecked, onCancel, onRerun, onRewind }: {
+export default memo(function RunJobs({ items, selectedId, checked, pending, onSelect, onChecked, onCancel, onRerun, onRewind, onStopAfter }: {
   items: WorkflowRunItem[]; selectedId?: string; checked: Set<string>; pending: boolean;
   onSelect: (id: string) => void; onChecked: (ids: string[]) => void;
+  onStopAfter: (item: WorkflowRunItem) => void;
   onRewind: (item: WorkflowRunItem) => void;
   onCancel: (ids: string[]) => void; onRerun: (ids: string[]) => void;
 }) {
@@ -55,6 +56,10 @@ export default memo(function RunJobs({ items, selectedId, checked, pending, onSe
       <Box sx={{ height: filtered.length * ROW_HEIGHT, position: "relative" }}>
         {visible.map((item, index) => {
           const active = ["await", "running"].includes(item.status);
+          const nextStep = item.steps.findIndex((step) => step.status !== "success");
+          const stopStep = item.steps.find((step) => step.nodeId === item.stopAfterNodeId);
+          const detail = stopStep ? `Will stop after ${stopStep.label}` : item.errorMessage || item.waitReason ||
+            `${item.steps.filter((step) => step.status === "success").length}/${item.steps.length} steps complete`;
           const rerunnable = item.status === "failed" || item.status === "cancelled";
           return <Box key={item.itemId} data-testid="job-row" onClick={() => onSelect(item.itemId)} sx={{ position: "absolute", top: (from + index) * ROW_HEIGHT,
             height: ROW_HEIGHT, boxSizing: "border-box", width: "100%", p: 1.25, borderBottom: "1px solid", borderColor: "divider",
@@ -67,14 +72,20 @@ export default memo(function RunJobs({ items, selectedId, checked, pending, onSe
               <Chip size="small" label={item.cancelRequestedAt ? "Cancelling" : item.status} sx={{ color: statusColor(item.status), bgcolor: `${statusColor(item.status)}18`, fontWeight: 600 }} />
             </Stack>
             <Stack direction="row" alignItems="center" sx={{ pl: 4.5 }}>
-              <Typography variant="caption" color={item.errorMessage ? "error" : "text.secondary"} noWrap title={item.errorMessage || item.waitReason} sx={{ flex: 1 }}>
-                {item.errorMessage || item.waitReason || `${item.steps.filter((step) => step.status === "success").length}/${item.steps.length} steps complete`}
+              <Typography variant="caption" color={item.errorMessage ? "error" : "text.secondary"} noWrap title={detail} sx={{ flex: 1 }}>
+                {detail}
               </Typography>
               <Button size="small" color={active ? "error" : "primary"} disabled={pending || !!item.pendingRewindNodeId || !!item.cancelRequestedAt || (!active && !rerunnable)}
                 aria-label={`${active ? "Cancel" : "Rerun"} job ${item.index + 1}`} onClick={(event) => { event.stopPropagation(); active ? onCancel([item.itemId]) : onRerun([item.itemId]); }}>
                 {active ? "Cancel" : "Rerun"}
               </Button>
             </Stack>
+            {active && !item.cancelRequestedAt && nextStep >= 0 && nextStep < item.steps.length - 1 && (
+              <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+                <Button size="small" disabled={pending} aria-label={`Stop after step for job ${item.index + 1}`}
+                  onClick={(event) => { event.stopPropagation(); onStopAfter(item); }}>Stop after step…</Button>
+              </Box>
+            )}
             {rerunnable && !item.cancelRequestedAt && !!item.steps.length && (
               <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
                 <Button size="small" disabled={pending} aria-label={`Rerun from step for job ${item.index + 1}`}
