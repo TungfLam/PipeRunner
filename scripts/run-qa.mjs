@@ -496,6 +496,29 @@ try {
   const page = await context.newPage();
   const errors = []; page.on("pageerror", (error) => errors.push(error.message));
 
+  await test("Browser: run inputs and job copy retain full values from saved input data", async () => {
+    const firstInput = "https://example.test/video/" + "long-identifier-".repeat(12);
+    const secondInput = "second job input";
+    const { run } = await request(`/workflows/${workflow._id}/runs`, {
+      textInputs: { value: [firstInput, secondInput] }, params: { delay: 20 }
+    }, token, "POST", 201);
+    await finished(run._id);
+    assert.notEqual(run.items[0].label, firstInput);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: web });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${web}/runs/${run._id}`);
+    await page.getByText(`1. ${firstInput}`, { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Copy job input" }).click();
+    await page.getByText("Job input copied.", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), firstInput);
+    await page.getByRole("button", { name: "View inputs", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Run inputs" });
+    await dialog.getByText(firstInput, { exact: true }).waitFor();
+    await dialog.getByText(secondInput, { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await page.setViewportSize({ width: 1440, height: 1000 });
+  });
+
   await test("Browser: cancelled job can use the keyboard to rewind from D to B", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${web}/runs/${rewindFixture._id}`);

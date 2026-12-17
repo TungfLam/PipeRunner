@@ -16,8 +16,10 @@ import RefreshIcon from "@mui/icons-material/Refresh";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import StopCircleOutlinedIcon from "@mui/icons-material/StopCircleOutlined";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
+import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import { api, downloadRelativeFile } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { RunInputsDialog } from "../components/RunInputsDialog";
 import { StopAfterStepDialog } from "../components/StopAfterStepDialog";
 import { RewindJobDialog } from "../components/RewindJobDialog";
 import RunJobs from "../components/RunJobs";
@@ -55,6 +57,7 @@ export function RunPage() {
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [tab, setTab] = useState(0);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [showInputs, setShowInputs] = useState(false);
   const [notice, setNotice] = useState<{ warning: boolean; text: string }>();
   const checked = useMemo(() => new Set(checkedIds), [checkedIds]);
   const workflowQuery = useQuery({
@@ -66,6 +69,10 @@ export function RunPage() {
   const stopItem = items.find((item) => item.itemId === stopTarget?.itemId);
   const rewindItem = items.find((item) => item.itemId === rewindTarget?.itemId);
   const selected = items.find((item) => item.itemId === selectedId) || items[0];
+  const selectedInputLabel = selected ? [
+    ...(selected.inputValues || []).map(({ value }) => value),
+    ...(selected.inputFiles || []).map((file) => file.originalName || file.name)
+  ].filter(Boolean).join(", ") || selected.label : "";
   const scheduledStep = selected?.steps.find((step) => step.nodeId === selected.stopAfterNodeId);
   const steps = selected?.steps || run?.steps || [];
   const step = steps.find((step) => step.nodeId === nodeId) || steps.find((step) => step.status === "running") ||
@@ -76,7 +83,7 @@ export function RunPage() {
     for (const item of items) result[item.status] = (result[item.status] || 0) + 1;
     return result;
   }, [items]);
-  useEffect(() => { setSelectedId(undefined); setNodeId(undefined); setCheckedIds([]); setTab(0); setNotice(undefined); setRewindTarget(undefined); setStopTarget(undefined); }, [runId]);
+  useEffect(() => { setSelectedId(undefined); setNodeId(undefined); setCheckedIds([]); setTab(0); setNotice(undefined); setRewindTarget(undefined); setStopTarget(undefined); setShowInputs(false); }, [runId]);
   useEffect(() => {
     if (!selectedId && items.length) setSelectedId((items.find((item) => item.status === "running") || items.find((item) => item.status === "failed") || items[0]).itemId);
   }, [items, selectedId]);
@@ -157,6 +164,7 @@ export function RunPage() {
           <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{runId} · {new Date(run.createdAt).toLocaleString()} · {duration(run.startedAt, run.finishedAt)}</Typography>
         </Box>
         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+          <Button variant="outlined" onClick={() => setShowInputs(true)}>View inputs</Button>
           <Button variant="outlined" startIcon={<RestartAltIcon />} disabled={action.isPending || !(counts.failed + counts.cancelled || (!items.length && rerunnable(run.status)))} onClick={() => action.mutate({ type: "rerun" })}>Rerun failed / cancelled</Button>
           <Button variant="outlined" color="error" startIcon={<StopCircleOutlinedIcon />} disabled={action.isPending || (!(counts.await + counts.running) && !active(run.status))} onClick={() => setConfirmCancel(true)}>Cancel all</Button>
         </Stack>
@@ -185,8 +193,20 @@ export function RunPage() {
       </Paper>}
       <Paper variant="outlined" sx={{ minWidth: 0, borderRadius: 2, overflow: "hidden", gridColumn: items.length ? undefined : "1 / -1" }}>
         <Box sx={{ p: 2, borderBottom: "1px solid", borderColor: "divider" }}>
-          <Stack direction="row" spacing={1} alignItems="center"><Typography variant="subtitle1" fontWeight={700} noWrap title={selected?.label} sx={{ flex: 1 }}>{selected ? `${selected.index + 1}. ${selected.label}` : "Run details"}</Typography>
-            {selected && <Chip size="small" label={selected.cancelRequestedAt ? "Cancelling…" : selected.status} variant="outlined" />}</Stack>
+          <Stack direction="row" spacing={1} alignItems="flex-start">
+            <Typography variant="subtitle1" fontWeight={700} sx={{ flex: 1, minWidth: 0, overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>
+              {selected ? `${selected.index + 1}. ${selectedInputLabel}` : "Run details"}
+            </Typography>
+            {selected && <Chip size="small" label={selected.cancelRequestedAt ? "Cancelling…" : selected.status} variant="outlined" />}
+            {selected && <Button size="small" startIcon={<ContentCopyIcon />} aria-label="Copy job input" onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(selectedInputLabel);
+                setNotice({ warning: false, text: "Job input copied." });
+              } catch {
+                setNotice({ warning: true, text: "Clipboard unavailable. You can select and copy the job input directly." });
+              }
+            }}>Copy</Button>}
+          </Stack>
           {selected && <Typography variant="caption" color="text.secondary">{selected.steps.filter((step) => step.status === "success").length}/{selected.steps.length} steps · {duration(selected.startedAt, selected.finishedAt)}</Typography>}
           {scheduledStep && <Typography variant="body2" color="warning.main">Will stop after {scheduledStep.label}</Typography>}
           {selected?.waitReason && <Typography variant="body2" color="text.secondary">{selected.waitReason}</Typography>}
@@ -218,6 +238,7 @@ export function RunPage() {
         </Suspense></Box>
       </Paper>
     </Box>
+    {showInputs && <RunInputsDialog run={run} onClose={() => setShowInputs(false)} />}
     {stopItem && stopTarget && <StopAfterStepDialog key={stopTarget.itemId} item={stopItem} error={stopError}
       sameAttempt={(stopItem.attemptId ?? null) === stopTarget.expectedAttemptId}
       pending={stopAfter.isPending} onClose={() => setStopTarget(undefined)} onSave={(nodeId) => {
