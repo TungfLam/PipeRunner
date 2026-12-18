@@ -9,7 +9,7 @@ interface RunPatch {
   items: WorkflowRunItem[]; steps: WorkflowRun["steps"];
 }
 
-export function useRunLive(runId: string, token: string | null) {
+export function useRunLive(runId: string) {
   const client = useQueryClient();
   const [socket, setSocket] = useState<Socket | null>(null);
   const [connected, setConnected] = useState(false);
@@ -24,8 +24,8 @@ export function useRunLive(runId: string, token: string | null) {
     refetchOnWindowFocus: false
   });
   useEffect(() => {
-    if (!token || !runId) return;
-    const connection = io(API_URL, { auth: { token } });
+    if (!runId) return;
+    const connection = io(API_URL);
     setSocket(connection);
     let pending: RunPatch | undefined;
     const items = new Map<string, { item: WorkflowRunItem; revision: number }>();
@@ -78,6 +78,6 @@ export function useRunLive(runId: string, token: string | null) {
       window.clearInterval(timer); document.removeEventListener("visibilitychange", visible);
       connection.emit("run:leave", runId); connection.disconnect(); setConnected(false); setSocket(null);
     };
-  }, [client, runId, token]);
+  }, [client, runId]);
   return { query, socket, connected };
 }

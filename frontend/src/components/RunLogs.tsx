@@ -131,7 +131,7 @@ export default memo(function RunLogs({ runId, itemId, step, socket, connected }:
       <Button size="small" onClick={() => { setPaused(!paused); if (paused) setFollowing(true); }}>{paused ? "Resume live" : "Pause"}</Button>
       <Button size="small" onClick={() => setFollowing(!following)}>{following ? "Auto-scroll on" : "Auto-scroll off"}</Button>
       <Button size="small" disabled={!text} onClick={() => void navigator.clipboard.writeText(text).catch(() => setError("Unable to copy logs to clipboard"))}>Copy</Button>
-      <Button size="small" disabled={!path} onClick={() => path && void downloadRelativeFile(path)}>Download full log</Button>
+      <Button size="small" disabled={!path} onClick={() => path && void downloadRelativeFile(runId, path)}>Download full log</Button>
     </Stack>
     {error && <Alert severity="warning">{error}</Alert>}
     <Box component="pre" ref={viewport} role="log" aria-label="Step logs" aria-live="off" onScroll={() => {

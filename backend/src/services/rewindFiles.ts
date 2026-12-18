@@ -17,13 +17,11 @@ async function statIfPresent(file: string) {
 }
 
 export async function removeRewindFiles(
-  userId: string,
   item: RunItem,
   retained: Set<string>,
   steps: { node: WorkflowNode; step: RunStep }[]
 ) {
   const root = path.resolve(fileStorageService.resolveRelativePath(item.workingDir!));
-  fileStorageService.assertUserOwnsPath(userId, item.workingDir!);
   const outputRoot = path.join(root, "output");
   const protectedPaths = new Set([...retained, ...(item.inputFiles || []).map((file) => file.relativePath)]);
   const warnings: string[] = [];
@@ -32,7 +30,6 @@ export async function removeRewindFiles(
       for (const output of node.outputs.filter((output) => output.type === "file")) {
         const relative = step.outputs?.[output.name];
         if (!relative || protectedPaths.has(relative)) continue;
-        fileStorageService.assertUserOwnsPath(userId, relative);
         const file = fileStorageService.resolveRelativePath(relative);
         if (!file.startsWith(outputRoot + path.sep)) throw new Error(`Output for ${node.label} is outside this job's output folder`);
         const stat = await statIfPresent(file);

@@ -1,3 +1,5 @@
+import Alert from "@mui/material/Alert";
+import TablePagination from "@mui/material/TablePagination";
 import DeleteIcon from "@mui/icons-material/Delete";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import RefreshIcon from "@mui/icons-material/Refresh";
@@ -18,42 +20,44 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import Typography from "@mui/material/Typography";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import { Link as RouterLink, useParams } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import { Link as RouterLink } from "react-router-dom";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import type { Workflow, WorkflowRun } from "../types/domain";
+import type { RunHistoryEntry } from "../types/domain";
 import { readableBytes, statusColor } from "../utils/status";
 
-function canDeleteRun(run: WorkflowRun) {
+function canDeleteRun(run: RunHistoryEntry) {
   return run.status !== "running" && run.status !== "await";
 }
 
 export function RunHistoryPage() {
-  const { workflowId = "" } = useParams();
   const queryClient = useQueryClient();
+  const [page, setPage] = useState(0);
   const [status, setStatus] = useState("");
   const [selectedRunIds, setSelectedRunIds] = useState<string[]>([]);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
-  const workflowQuery = useQuery({
-    queryKey: ["workflow", workflowId],
-    queryFn: async () => (await api.get<{ workflow: Workflow }>(`/workflows/${workflowId}`)).data.workflow
-  });
-
   const runsQuery = useQuery({
-    queryKey: ["workflow-runs", workflowId, status],
-    queryFn: async () =>
-      (
-        await api.get<{ runs: WorkflowRun[] }>(`/workflows/${workflowId}/runs`, {
-          params: status ? { status } : {}
-        })
-      ).data.runs
+    queryKey: ["run-history", page, status],
+    queryFn: async () => (await api.get<{ runs: RunHistoryEntry[]; total: number; pageSize: number }>("/runs/history", {
+      params: { page, status: status || undefined }
+    })).data
   });
 
-  const runs = runsQuery.data || [];
+  useEffect(() => {
+    if (!runsQuery.data) return;
+    const lastPage = Math.max(0, Math.ceil(runsQuery.data.total / runsQuery.data.pageSize) - 1);
+    if (page > lastPage) {
+      setPage(lastPage);
+      setSelectedRunIds([]);
+    }
+  }, [page, runsQuery.data]);
+
+  const runs = runsQuery.data?.runs || [];
   const deletableRuns = useMemo(() => runs.filter(canDeleteRun), [runs]);
-  const selectedSet = useMemo(() => new Set(selectedRunIds), [selectedRunIds]);
+  const selectedIds = deletableRuns.filter((run) => selectedRunIds.includes(run._id)).map((run) => run._id);
+  const selectedSet = new Set(selectedIds);
   const allDeletableSelected = deletableRuns.length > 0 && deletableRuns.every((run) => selectedSet.has(run._id));
   const someDeletableSelected = deletableRuns.some((run) => selectedSet.has(run._id));
   const selectedStorageBytes = runs
@@ -65,8 +69,8 @@ export function RunHistoryPage() {
     onSuccess: async () => {
       setSelectedRunIds([]);
       setDeleteDialogOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["workflow-runs", workflowId, status] });
-      await queryClient.invalidateQueries({ queryKey: ["project-runs"] });
+      await queryClient.invalidateQueries({ queryKey: ["run-history"] });
+      await queryClient.invalidateQueries({ queryKey: ["recent-runs"] });
     }
   });
 
@@ -92,13 +96,10 @@ export function RunHistoryPage() {
             <Typography variant="h5" sx={{ fontWeight: 700 }}>
               Run History
             </Typography>
-            <Typography variant="body2" color="text.secondary">
-              {workflowQuery.data?.name}
-            </Typography>
           </Box>
           <FormControl size="small" sx={{ minWidth: 180 }}>
             <InputLabel>Status</InputLabel>
-            <Select label="Status" value={status} onChange={(event) => setStatus(event.target.value)}>
+            <Select label="Status" value={status} onChange={(event) => { setStatus(event.target.value); setPage(0); setSelectedRunIds([]); }}>
               <MenuItem value="">All</MenuItem>
               <MenuItem value="await">Await</MenuItem>
               <MenuItem value="running">Running</MenuItem>
@@ -114,29 +115,22 @@ export function RunHistoryPage() {
             startIcon={<DeleteIcon />}
             variant="outlined"
             color="error"
-            disabled={selectedRunIds.length === 0 || bulkDeleteRuns.isPending}
+            disabled={selectedIds.length === 0 || bulkDeleteRuns.isPending}
             onClick={() => setDeleteDialogOpen(true)}
           >
             Delete Selected
           </Button>
-          {selectedRunIds.length > 0 && (
+          {selectedIds.length > 0 && (
             <Typography variant="body2" color="text.secondary">
-              Selected: {selectedRunIds.length}, about {readableBytes(selectedStorageBytes) || "0 B"}
+              Selected: {selectedIds.length}, about {readableBytes(selectedStorageBytes) || "0 B"}
             </Typography>
-          )}
-          {workflowQuery.data && (
-            <Button
-              component={RouterLink}
-              to={`/projects/${workflowQuery.data.projectId}/workflows/${workflowId}`}
-              variant="contained"
-            >
-              Editor
-            </Button>
           )}
         </Stack>
       </Paper>
 
-      <Paper sx={{ overflow: "hidden" }} elevation={1}>
+      {runsQuery.isError && <Alert severity="error">Could not load run history.</Alert>}
+      {bulkDeleteRuns.isError && <Alert severity="error">Could not delete the selected runs.</Alert>}
+      <Paper sx={{ overflowX: "auto" }} elevation={1}>
         <Table>
           <TableHead>
             <TableRow>
@@ -148,6 +142,7 @@ export function RunHistoryPage() {
                   onChange={toggleAllVisible}
                 />
               </TableCell>
+              <TableCell>Workflow</TableCell>
               <TableCell>Started</TableCell>
               <TableCell>Status</TableCell>
               <TableCell>Storage</TableCell>
@@ -167,13 +162,14 @@ export function RunHistoryPage() {
                     onChange={() => toggleRun(run._id)}
                   />
                 </TableCell>
+                <TableCell>{run.workflowName}</TableCell>
                 <TableCell>{run.startedAt ? new Date(run.startedAt).toLocaleString() : new Date(run.createdAt).toLocaleString()}</TableCell>
                 <TableCell>
                   <Chip size="small" label={run.status} sx={{ bgcolor: statusColor(run.status), color: "#fff" }} />
                 </TableCell>
                 <TableCell>{readableBytes(run.storageBytes) || "0 B"}</TableCell>
-                <TableCell>{run.steps?.length || 0}</TableCell>
-                <TableCell>{run.outputFiles?.length || 0}</TableCell>
+                <TableCell>{run.stepCount}</TableCell>
+                <TableCell>{run.outputCount}</TableCell>
                 <TableCell>{run.finishedAt ? new Date(run.finishedAt).toLocaleString() : ""}</TableCell>
                 <TableCell align="right">
                   <Button component={RouterLink} to={`/runs/${run._id}`} startIcon={<OpenInNewIcon />} size="small">
@@ -182,9 +178,9 @@ export function RunHistoryPage() {
                 </TableCell>
               </TableRow>
             ))}
-            {!runsQuery.isLoading && runsQuery.data?.length === 0 && (
+            {!runsQuery.isLoading && runsQuery.data?.runs.length === 0 && (
               <TableRow>
-                <TableCell colSpan={8}>
+                <TableCell colSpan={9}>
                   <Typography variant="body2" color="text.secondary">
                     No runs match this filter.
                   </Typography>
@@ -193,15 +189,22 @@ export function RunHistoryPage() {
             )}
           </TableBody>
         </Table>
+        {runsQuery.data && (
+          <TablePagination component="div" count={runsQuery.data.total}
+            rowsPerPageOptions={[runsQuery.data.pageSize]} rowsPerPage={runsQuery.data.pageSize}
+            page={Math.min(page, Math.max(0, Math.ceil(runsQuery.data.total / runsQuery.data.pageSize) - 1))}
+            onPageChange={(_event, nextPage) => { setPage(nextPage); setSelectedRunIds([]); }}
+          />
+        )}
       </Paper>
       <ConfirmDialog
         open={deleteDialogOpen}
         title="Delete Runs"
-        description={`Delete ${selectedRunIds.length} selected run${selectedRunIds.length === 1 ? "" : "s"} using about ${readableBytes(selectedStorageBytes) || "0 B"}? Database records and local run folders under DATA_ROOT will be removed.`}
+        description={`Delete ${selectedIds.length} selected run${selectedIds.length === 1 ? "" : "s"} using about ${readableBytes(selectedStorageBytes) || "0 B"}? Database records and local run folders under DATA_ROOT will be removed.`}
         confirmLabel="Delete"
         loading={bulkDeleteRuns.isPending}
         onCancel={() => setDeleteDialogOpen(false)}
-        onConfirm={() => bulkDeleteRuns.mutate(selectedRunIds)}
+        onConfirm={() => bulkDeleteRuns.mutate(selectedIds)}
       />
     </Stack>
   );

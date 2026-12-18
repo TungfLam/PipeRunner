@@ -6,16 +6,8 @@ export const api = axios.create({
   baseURL: `${API_URL}/api`
 });
 
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("workflow-auth-token");
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
-});
-
-export async function downloadRelativeFile(relativePath: string) {
-  const response = await api.get("/files/download", {
+export async function downloadRelativeFile(runId: string, relativePath: string) {
+  const response = await api.get(`/runs/${runId}/files/download`, {
     params: { path: relativePath },
     responseType: "blob"
   });

@@ -8,11 +8,9 @@ dotenv.config();
 const envSchema = z.object({
   PORT: z.coerce.number().default(4000),
   MONGODB_URI: z.string().default("mongodb://localhost:27017/workflow_app"),
-  JWT_SECRET: z.string().min(8, "JWT_SECRET must be at least 8 characters").default("change_me_dev_secret"),
   DATA_ROOT: z.string().default("/data/workflow-app"),
-  MAX_UPLOAD_MB: z.coerce.number().positive().default(5000),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
-  FRONTEND_URL: z.string().default("http://localhost:5173")
+  FRONTEND_URL: z.string().default("http://localhost:5175,http://127.0.0.1:5175")
 });
 
 export const env = envSchema.parse(process.env);

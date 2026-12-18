@@ -23,24 +23,32 @@ import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import { Link as RouterLink, useParams } from "react-router-dom";
-import { api, downloadRelativeFile } from "../api/client";
+import { useState } from "react";
+import { Link as RouterLink } from "react-router-dom";
+import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import type { Project, StoredFile, Workflow, WorkflowRun } from "../types/domain";
-import { readableBytes, statusColor } from "../utils/status";
+import type { RecentRun, Workflow } from "../types/domain";
+import { statusColor } from "../utils/status";
 
 interface WorkflowExportFile {
   format: "workflow-app.workflow";
   version: 1;
   exportedAt: string;
-  workflow: Pick<Workflow, "name" | "description" | "nodes" | "edges">;
+  workflow: Pick<Workflow, "name" | "description" | "nodes" | "edges" | "executionOrder" | "defaultExportRoot">;
 }
 
-type ImportableWorkflow = Pick<Workflow, "name" | "description" | "nodes" | "edges">;
+type ImportableWorkflow = Pick<Workflow, "name" | "description" | "nodes" | "edges" | "executionOrder" | "defaultExportRoot">;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseImportedOrder(value: unknown): string[] | null {
+  if (value === null) return null;
+  if (!Array.isArray(value) || !value.every((id) => typeof id === "string")) {
+    throw new Error("Invalid execution order in workflow export.");
+  }
+  return value;
 }
 
 function extractImportableWorkflow(value: unknown): ImportableWorkflow {
@@ -53,7 +61,9 @@ function extractImportableWorkflow(value: unknown): ImportableWorkflow {
     name: typeof candidate.name === "string" ? candidate.name : "Imported workflow",
     description: typeof candidate.description === "string" ? candidate.description : "",
     nodes: candidate.nodes as Workflow["nodes"],
-    edges: candidate.edges as Workflow["edges"]
+    edges: candidate.edges as Workflow["edges"],
+    defaultExportRoot: typeof candidate.defaultExportRoot === "string" ? candidate.defaultExportRoot : undefined,
+    executionOrder: candidate.executionOrder === undefined ? undefined : parseImportedOrder(candidate.executionOrder)
   };
 }
 
@@ -141,8 +151,7 @@ const exampleEdges: Workflow["edges"] = [
   }
 ];
 
-export function ProjectDetailPage() {
-  const { projectId = "" } = useParams();
+export function WorkflowsPage() {
   const queryClient = useQueryClient();
   const [workflowName, setWorkflowName] = useState("");
   const [workflowToDelete, setWorkflowToDelete] = useState<Workflow | null>(null);
@@ -152,41 +161,21 @@ export function ProjectDetailPage() {
     message: ""
   });
 
-  const projectQuery = useQuery({
-    queryKey: ["project", projectId],
-    queryFn: async () => (await api.get<{ project: Project }>(`/projects/${projectId}`)).data.project
-  });
-
   const workflowsQuery = useQuery({
-    queryKey: ["workflows", projectId],
-    queryFn: async () => (await api.get<{ workflows: Workflow[] }>(`/projects/${projectId}/workflows`)).data.workflows
+    queryKey: ["workflows"],
+    queryFn: async () => (await api.get<{ workflows: Workflow[] }>(`/workflows`)).data.workflows
   });
-
-  const filesQuery = useQuery({
-    queryKey: ["project-files", projectId],
-    queryFn: async () => (await api.get<{ files: StoredFile[] }>(`/projects/${projectId}/files`)).data.files
-  });
-
-  const workflowIds = useMemo(() => (workflowsQuery.data || []).map((workflow) => workflow._id).join(","), [workflowsQuery.data]);
 
   const recentRunsQuery = useQuery({
-    queryKey: ["project-runs", projectId, workflowIds],
-    enabled: Boolean(workflowIds),
-    queryFn: async () => {
-      const responses = await Promise.all(
-        (workflowsQuery.data || []).map((workflow) => api.get<{ runs: WorkflowRun[] }>(`/workflows/${workflow._id}/runs`))
-      );
-      return responses
-        .flatMap((response) => response.data.runs)
-        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-        .slice(0, 10);
-    }
+    queryKey: ["recent-runs"],
+    queryFn: async () => (await api.get<{ runs: RecentRun[] }>("/runs")).data.runs,
+    refetchInterval: 5000
   });
 
   const createWorkflow = useMutation({
     mutationFn: async (kind: "blank" | "example") => {
       const name = workflowName.trim() || (kind === "example" ? "Mock media workflow" : "Untitled workflow");
-      return api.post(`/projects/${projectId}/workflows`, {
+      return api.post(`/workflows`, {
         name,
         description: kind === "example" ? "Example three-step workflow using the bundled Python mock tools." : "",
         nodes: kind === "example" ? exampleNodes : [],
@@ -195,7 +184,7 @@ export function ProjectDetailPage() {
     },
     onSuccess: async () => {
       setWorkflowName("");
-      await queryClient.invalidateQueries({ queryKey: ["workflows", projectId] });
+      await queryClient.invalidateQueries({ queryKey: ["workflows"] });
     }
   });
 
@@ -203,17 +192,9 @@ export function ProjectDetailPage() {
     mutationFn: async (workflowId: string) => api.delete(`/workflows/${workflowId}`),
     onSuccess: async () => {
       setWorkflowToDelete(null);
-      await queryClient.invalidateQueries({ queryKey: ["workflows", projectId] });
+      void queryClient.invalidateQueries({ queryKey: ["recent-runs"] });
+      await queryClient.invalidateQueries({ queryKey: ["workflows"] });
     }
-  });
-
-  const uploadFiles = useMutation({
-    mutationFn: async (files: FileList) => {
-      const formData = new FormData();
-      Array.from(files).forEach((file) => formData.append("files", file));
-      return api.post(`/projects/${projectId}/files/upload`, formData);
-    },
-    onSuccess: async () => queryClient.invalidateQueries({ queryKey: ["project-files", projectId] })
   });
 
   const importWorkflow = useMutation({
@@ -226,15 +207,17 @@ export function ProjectDetailPage() {
           ? workflowPayload.name.trim()
           : file.name.replace(/\.json$/i, "") || "Imported workflow";
 
-      return api.post(`/projects/${projectId}/workflows`, {
+      return api.post(`/workflows`, {
         name: `${importedName} imported`,
         description: typeof workflowPayload.description === "string" ? workflowPayload.description : "",
         nodes: workflowPayload.nodes,
+        defaultExportRoot: workflowPayload.defaultExportRoot,
+        executionOrder: workflowPayload.executionOrder,
         edges: workflowPayload.edges
       });
     },
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["workflows", projectId] });
+      await queryClient.invalidateQueries({ queryKey: ["workflows"] });
       setToast({ open: true, severity: "success", message: "Workflow imported." });
     },
     onError: (error) => {
@@ -255,6 +238,8 @@ export function ProjectDetailPage() {
         name: workflow.name,
         description: workflow.description || "",
         nodes: workflow.nodes,
+        executionOrder: workflow.executionOrder,
+        defaultExportRoot: workflow.defaultExportRoot,
         edges: workflow.edges
       }
     };
@@ -269,20 +254,6 @@ export function ProjectDetailPage() {
 
   return (
     <Stack spacing={3}>
-      <Stack direction="row" alignItems="flex-start" spacing={2}>
-        <Box sx={{ flexGrow: 1 }}>
-          <Typography variant="h4" sx={{ fontWeight: 700 }}>
-            {projectQuery.data?.name || "Project"}
-          </Typography>
-          <Typography variant="body2" color="text.secondary">
-            {projectQuery.data?.description}
-          </Typography>
-        </Box>
-        <Button component={RouterLink} to="/dashboard" variant="outlined">
-          Projects
-        </Button>
-      </Stack>
-
       <Paper sx={{ p: 2 }} elevation={1}>
         <Stack direction={{ xs: "column", md: "row" }} spacing={1.5} alignItems={{ md: "center" }}>
           <TextField
@@ -323,10 +294,8 @@ export function ProjectDetailPage() {
           >
             Example
           </Button>
-          <Box sx={{ flexGrow: 1 }} />
-          <Button startIcon={<UploadFileIcon />} variant="outlined" component="label">
-            Upload Files
-            <input hidden type="file" multiple onChange={(event) => event.target.files && uploadFiles.mutate(event.target.files)} />
+          <Button component={RouterLink} to="/runs" startIcon={<HistoryIcon />} variant="outlined">
+            History
           </Button>
         </Stack>
       </Paper>
@@ -352,7 +321,7 @@ export function ProjectDetailPage() {
                   <TableCell>
                     <Button
                       component={RouterLink}
-                      to={`/projects/${projectId}/workflows/${workflow._id}`}
+                      to={`/workflows/${workflow._id}`}
                       startIcon={<AccountTreeIcon />}
                     >
                       {workflow.name}
@@ -364,11 +333,6 @@ export function ProjectDetailPage() {
                     <Tooltip title="Export workflow">
                       <IconButton onClick={() => exportWorkflow(workflow)}>
                         <DownloadIcon />
-                      </IconButton>
-                    </Tooltip>
-                    <Tooltip title="Run history">
-                      <IconButton component={RouterLink} to={`/workflows/${workflow._id}/runs`}>
-                        <HistoryIcon />
                       </IconButton>
                     </Tooltip>
                     <Tooltip title="Delete workflow">
@@ -395,7 +359,7 @@ export function ProjectDetailPage() {
                   <TableRow key={run._id} hover>
                     <TableCell>
                       <Button component={RouterLink} to={`/runs/${run._id}`}>
-                        {new Date(run.createdAt).toLocaleString()}
+                        {run.workflowName} · {new Date(run.createdAt).toLocaleString()}
                       </Button>
                     </TableCell>
                     <TableCell align="right">
@@ -416,42 +380,7 @@ export function ProjectDetailPage() {
             </Table>
           </Paper>
 
-          <Paper sx={{ overflow: "hidden" }} elevation={1}>
-            <Box sx={{ px: 2, py: 1.5 }}>
-              <Typography variant="h6">Project Files</Typography>
-            </Box>
-            <Divider />
-            <Table size="small">
-              <TableBody>
-                {(filesQuery.data || []).slice(0, 12).map((file) => (
-                  <TableRow key={file.relativePath}>
-                    <TableCell sx={{ maxWidth: 260 }}>
-                      <Typography variant="body2" noWrap title={file.relativePath}>
-                        {file.name}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {readableBytes(file.size)}
-                      </Typography>
-                    </TableCell>
-                    <TableCell align="right">
-                      <Button size="small" onClick={() => downloadRelativeFile(file.relativePath)}>
-                        Download
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-                {!filesQuery.data?.length && (
-                  <TableRow>
-                    <TableCell>
-                      <Typography variant="body2" color="text.secondary">
-                        No uploaded files.
-                      </Typography>
-                    </TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </Paper>
+
         </Stack>
       </Box>
       <ConfirmDialog

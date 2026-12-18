@@ -22,7 +22,7 @@ const api = `http://127.0.0.1:${basePort}`;
 const runId = "000000000000000000000001";
 const workflowId = "000000000000000000000002";
 const initial = ("Previous log output: xin chào 🌏 " + "x".repeat(100) + "\n").repeat(1000);
-const workflow = { _id: workflowId, projectId: "000000000000000000000003", name: "50 jobs · live log benchmark",
+const workflow = { _id: workflowId, name: "50 jobs · live log benchmark",
   nodes: Array.from({ length: 3 }, (_, i) => ({ id: `node_${i}`, type: "tool", label: `Processing step ${i + 1}`,
     position: { x: i * 450, y: 100 }, toolConfig: { bin: "processor", args: [], maxConcurrent: 50 },
     inputs: [{ name: "input", type: "file" }], outputs: [{ name: "output", type: "file" }] })),
@@ -30,8 +30,8 @@ const workflow = { _id: workflowId, projectId: "000000000000000000000003", name:
 const steps = workflow.nodes.map((node, i) => ({ nodeId: node.id, label: node.label, status: i ? "await" : "running",
   attemptId: "attempt", startedAt: new Date().toISOString(), command: "processor", args: ["--input", "sample.mp4"] }));
 let logs = [], offsets = [], tick = 0, revision = 0;
-const makeRun = () => ({ _id: runId, userId: "benchmark", projectId: workflow.projectId, workflowId, status: "running", revision,
-  workflowSnapshot: workflow, workingDir: "users/benchmark/project/run", createdAt: new Date().toISOString(), startedAt: new Date().toISOString(),
+const makeRun = () => ({ _id: runId, workflowId, status: "running", revision,
+  workflowSnapshot: workflow, workingDir: "runs/benchmark", createdAt: new Date().toISOString(), startedAt: new Date().toISOString(),
   inputFiles: [], outputFiles: [], steps, items: Array.from({ length: 50 }, (_, i) => ({
     itemId: `item_${String(i + 1).padStart(3, "0")}`, index: i, label: `Media job ${i + 1}.mp4`, status: "running", attemptId: "attempt",
     startedAt: new Date().toISOString(), steps, inputFiles: [], inputValues: [], outputFiles: [] })) });
@@ -76,7 +76,6 @@ async function preview(source, output, port) {
 async function measure(port, name) {
   logs = Array.from({ length: 50 }, () => initial); offsets = Array(50).fill(0); tick = 0; revision = 0;
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
-  await context.addInitScript(() => { localStorage.setItem("workflow-auth-token", "benchmark"); localStorage.setItem("workflow-auth-user", JSON.stringify({ id: "benchmark", username: "benchmark" })); });
   const page = await context.newPage();
   const errors = []; page.on("pageerror", (e) => errors.push(e.message));
   const cdp = await context.newCDPSession(page);

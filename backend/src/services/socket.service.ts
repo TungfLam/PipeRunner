@@ -1,15 +1,8 @@
 import type { Server as HttpServer } from "http";
-import jwt from "jsonwebtoken";
 import { Server, type Socket } from "socket.io";
 import { isAllowedCorsOrigin } from "../config/cors";
-import { env } from "../config/env";
 import { RunModel } from "../models/Run";
 import { Types } from "mongoose";
-
-interface SocketPayload {
-  sub: string;
-  username: string;
-}
 
 class SocketService {
   private io?: Server;
@@ -17,6 +10,7 @@ class SocketService {
 
   initialize(httpServer: HttpServer) {
     this.io = new Server(httpServer, {
+      allowRequest: (req, callback) => callback(null, isAllowedCorsOrigin(req.headers.origin)),
       cors: {
         origin(origin, callback) {
           if (isAllowedCorsOrigin(origin)) {
@@ -29,21 +23,6 @@ class SocketService {
       }
     });
 
-    this.io.use((socket, next) => {
-      try {
-        const token = socket.handshake.auth?.token || socket.handshake.headers.authorization?.replace(/^Bearer\s+/i, "");
-        if (!token) {
-          return next(new Error("Missing token"));
-        }
-        const payload = jwt.verify(token, env.JWT_SECRET) as SocketPayload;
-        socket.data.userId = payload.sub;
-        socket.data.username = payload.username;
-        return next();
-      } catch {
-        return next(new Error("Invalid token"));
-      }
-    });
-
     this.io.on("connection", (socket) => this.registerHandlers(socket));
     return this.io;
   }
@@ -52,7 +31,7 @@ class SocketService {
     socket.on("run:join", async (runId: string, acknowledge?: (value: unknown) => void) => {
       try {
         if (!Types.ObjectId.isValid(runId)) return;
-        const run = await RunModel.findOne({ _id: runId, userId: socket.data.userId }).select("_id").lean();
+        const run = await RunModel.findOne({ _id: runId }).select("_id").lean();
         if (run) { await socket.join(this.room(runId)); acknowledge?.({ joined: true }); }
       } catch { acknowledge?.({ joined: false }); }
     });
@@ -64,7 +43,7 @@ class SocketService {
       try {
         if (!input || !Types.ObjectId.isValid(input.runId) || ![input.itemId, input.nodeId, input.attemptId].every((value) => typeof value === "string" && value.length < 256)) return;
         for (const room of socket.rooms) if (room.startsWith("log:")) await socket.leave(room);
-        if (await RunModel.exists({ _id: input.runId, userId: socket.data.userId })) {
+        if (await RunModel.exists({ _id: input.runId })) {
           await socket.join(this.logRoom(input.runId, input.itemId, input.nodeId, input.attemptId));
           acknowledge?.({ joined: true });
         }

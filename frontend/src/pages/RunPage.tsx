@@ -25,7 +25,6 @@ import { RewindJobDialog } from "../components/RewindJobDialog";
 import RunJobs from "../components/RunJobs";
 import RunLogs from "../components/RunLogs";
 import { useRunLive } from "../hooks/useRunLive";
-import { useAuthStore } from "../stores/authStore";
 import type { Workflow, WorkflowRun, WorkflowRunItem } from "../types/domain";
 import { statusColor } from "../utils/status";
 
@@ -44,9 +43,8 @@ function duration(start?: string, finish?: string) {
 
 export function RunPage() {
   const { runId = "" } = useParams();
-  const token = useAuthStore((state) => state.token);
   const client = useQueryClient();
-  const { query, socket, connected } = useRunLive(runId, token);
+  const { query, socket, connected } = useRunLive(runId);
   const run = query.data;
   const [selectedId, setSelectedId] = useState<string>();
   const [rewindTarget, setRewindTarget] = useState<{ itemId: string; expectedAttemptId: string | null }>();
@@ -108,7 +106,8 @@ export function RunPage() {
       setConfirmCancel(false);
       setNotice({ warning: !!result.warnings?.length || result.skipped.length > 0 || result.acceptedItemIds.length === 0,
         text: `${input.type === "cancel" ? "Cancelled" : "Queued for rerun"}: ${result.acceptedItemIds.length} job(s).${result.skipped.length ? ` Skipped: ${result.skipped.map((item) => `${item.itemId}: ${item.reason}`).join("; ")}` : ""} ${result.warnings?.join(" ") || ""}`.trim() });
-      void client.invalidateQueries({ queryKey: ["workflow-runs", run?.workflowId] });
+      void client.invalidateQueries({ queryKey: ["run-history"] });
+      void client.invalidateQueries({ queryKey: ["recent-runs"] });
     },
     onError: (error: unknown, input) => {
       const response = error as { response?: { data?: { message?: string } }; message?: string };
@@ -150,7 +149,7 @@ export function RunPage() {
 
   return <Stack spacing={2.5}>
     <Stack direction="row" alignItems="center" justifyContent="space-between">
-      <Button component={RouterLink} to={`/workflows/${run.workflowId}/runs`} startIcon={<ArrowBackIcon />} size="small">Run history</Button>
+      <Button component={RouterLink} to="/runs" startIcon={<ArrowBackIcon />} size="small">Run history</Button>
       <Stack direction="row" spacing={1} alignItems="center"><Box sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: connected ? "success.main" : "warning.main" }} />
         <Typography variant="caption" color="text.secondary">{connected ? "Live updates" : "Reconnecting · refresh every 5s"}</Typography>
         <Button size="small" startIcon={<RefreshIcon />} onClick={() => void query.refetch()}>Refresh</Button></Stack>
@@ -229,11 +228,11 @@ export function RunPage() {
             {!!selected?.archivedLogs?.length && <Box component="details">
               <Box component="summary" sx={{ cursor: "pointer" }}>Previous step logs</Box>
               {selected.archivedLogs.map((log, index) => <Button key={log.logPath} size="small"
-                onClick={() => void downloadRelativeFile(log.logPath)}>{log.label} · {index + 1}</Button>)}
+                onClick={() => void downloadRelativeFile(runId, log.logPath)}>{log.label} · {index + 1}</Button>)}
             </Box>}
             {step && <RunLogs runId={runId} itemId={selected?.itemId} step={step} socket={socket} connected={connected} />}
           </Stack>}
-          {tab === 1 && <RunFiles key={selected?.itemId || runId} inputs={selected?.inputFiles || run.inputFiles} values={selected?.inputValues || []} outputs={selected?.outputFiles || run.outputFiles} />}
+          {tab === 1 && <RunFiles runId={runId} key={selected?.itemId || runId} inputs={selected?.inputFiles || run.inputFiles} values={selected?.inputValues || []} outputs={selected?.outputFiles || run.outputFiles} />}
           {tab === 2 && (workflow ? <RunGraph workflow={workflow} steps={steps} onSelect={(id) => { setNodeId(id); setTab(0); }} /> : <Alert severity="info">Workflow configuration is unavailable for this legacy run.</Alert>)}
         </Suspense></Box>
       </Paper>

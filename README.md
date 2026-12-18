@@ -1,13 +1,13 @@
 # Local Workflow Runner
 
-A private personal workflow automation app for running local Python and terminal tools as visual workflows. It stores users, projects, workflows, and runs in MongoDB, keeps files on the local filesystem under `DATA_ROOT`, and streams child process logs to the browser with Socket.IO.
+A private personal workflow automation app for running local Python and terminal tools as visual workflows. It stores workflows and runs in MongoDB, keeps files on the local filesystem under `DATA_ROOT`, and streams child process logs to the browser with Socket.IO.
 
 <img width="1364" height="764" alt="image" src="https://github.com/user-attachments/assets/3ce80a0a-585d-44d2-9fe3-c7be0b6bdf87" />
 
 ## Stack
 
 - Frontend: React, Vite, TypeScript, MUI, Zustand, TanStack Query, React Hook Form, Zod, Socket.IO Client, `@xyflow/react`
-- Backend: Node.js, Express, TypeScript, MongoDB, Mongoose, Socket.IO, JWT, bcrypt, Multer, `child_process.spawn`
+- Backend: Node.js, Express, TypeScript, MongoDB, Mongoose, Socket.IO, `child_process.spawn`
 - Tools: example Python scripts in `tools/examples`
 
 ## Setup
@@ -38,24 +38,35 @@ A private personal workflow automation app for running local Python and terminal
 
 5. Open:
 
-   - Frontend: `http://localhost:5173`
+   - Frontend: `http://localhost:5175`
    - Backend health: `http://localhost:4000/health`
 
 ## First Run
 
-1. Register a user.
-2. Create a project.
-3. Click `Example` to create the bundled three-step workflow.
-4. Open the workflow editor.
-5. Click `Run` and choose any small file for the `video` input. The mock extractor accepts any existing file and creates a valid short WAV.
-6. Open the run page to see step status, live logs, and output previews.
+1. Click `Example` to create the bundled three-step workflow.
+2. Open the workflow editor.
+3. Click `Run` and enter the absolute path of any small file on the backend machine for the `video` input. The mock extractor accepts any existing file and creates a valid short WAV.
+4. Open the run page to see step status, live logs, and output previews.
+
+## Upgrade an existing installation
+
+Stop the backend and back up MongoDB and `DATA_ROOT` together. Use the same database and storage configuration for the migration and the app.
+
+```sh
+npm run migrate:personal
+npm run migrate:personal -- --apply
+```
+
+The first command reports legacy workflow and run counts. Apply preserves record IDs, history and file paths while removing Project and account fields. Both commands check the backend lease and stop if active runs remain. It is safe to retry an interrupted migration. The old Project and user collections and files remain on disk for recovery. Restart the app after migration.
+
+New runs accept JSON with `textInputs` and `inputs` keyed by input name. Use arrays of absolute file paths in `inputs`. The runner stores a copy of each file for reruns.
 
 ## Data Layout
 
 Runs are stored under:
 
 ```text
-DATA_ROOT/users/{userId}/projects/{projectId}/runs/{timestamp}_{runId}/
+DATA_ROOT/runs/{timestamp}_{runId}/
   input/
   output/
   temp/
@@ -63,7 +74,7 @@ DATA_ROOT/users/{userId}/projects/{projectId}/runs/{timestamp}_{runId}/
   manifest.json
 ```
 
-The database stores metadata and DATA_ROOT-relative paths. File preview/download endpoints reject absolute paths and paths outside the authenticated user prefix.
+The database stores metadata and DATA_ROOT-relative paths. File preview/download endpoints reject absolute paths and paths outside the selected run directory.
 
 ## Command Model
 
@@ -116,29 +127,28 @@ In the workflow editor, click a tool node and configure it with form fields:
   --verbose
   ```
 
-The UI generates the stored `args` automatically. You can also add a `File Input` node, connect its output handle to the first tool input, and the run dialog will ask you to choose that local file.
+The UI generates the stored `args` automatically. You can also add a `File Input` node, connect its output handle to the first tool input, and the run dialog will ask for absolute file paths on the backend machine, one per line.
 
 ## API Summary
 
-- Auth: `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
-- Projects: `GET|POST /api/projects`, `GET|PATCH|DELETE /api/projects/:projectId`
-- Workflows: `GET|POST /api/projects/:projectId/workflows`, `GET|PATCH|DELETE /api/workflows/:workflowId`
-- Runs: `POST /api/workflows/:workflowId/runs`, `GET /api/workflows/:workflowId/runs`, `GET /api/runs/:runId`, `POST /api/runs/:runId/cancel`
+- Workflows: `GET|POST /api/workflows`, `GET|PATCH|DELETE /api/workflows/:workflowId`
+- Recent runs: `GET /api/runs` returns the 10 latest run summaries.
+- Runs: `POST /api/workflows/:workflowId/runs`, `GET /api/runs/history`, `GET /api/runs/:runId`, `POST /api/runs/:runId/cancel`
 - Cancel: `POST /api/runs/:runId/cancel` with `{}` cancels every active job in that run; `{ "itemIds": ["item_001"] }` cancels selected jobs.
 - Rerun: `POST /api/runs/:runId/rerun` with `{}` resumes all failed/cancelled jobs; `itemIds` selects jobs. The previous `itemId` + `nodeId` request is also supported. Both actions return `{ run, acceptedItemIds, skipped }`; skipped entries include a reason.
-- Logs: `GET /api/runs/:runId/logs?itemId=...&nodeId=...&attemptId=...` returns a bounded tail (at most 256 KiB total), with `startCursor`, `nextCursor`, `totalBytes` and `hasMore`. Pass `cursor=nextCursor` for new bytes or `before=startCursor` for earlier output. Download complete logs using the authenticated file download endpoint.
-- Files: `POST /api/projects/:projectId/files/upload`, `GET /api/files/preview?path=...`, `GET /api/files/download?path=...`
+- Logs: `GET /api/runs/:runId/logs?itemId=...&nodeId=...&attemptId=...` returns a bounded tail (at most 256 KiB total), with `startCursor`, `nextCursor`, `totalBytes` and `hasMore`. Pass `cursor=nextCursor` for new bytes or `before=startCursor` for earlier output. Download complete logs using the run file download endpoint.
+- Files: `GET /api/runs/:runId/files/preview?path=...`, `GET /api/runs/:runId/files/download?path=...`
 
 ## Notes
 
 - The runner validates the graph is acyclic and currently executes nodes sequentially in topological order.
 - Multiple input and output handles are supported in the schema and node UI.
-- For production use, change `JWT_SECRET`, place `DATA_ROOT` on a persistent disk, and put the backend behind HTTPS.
+- The app has no login and executes local commands. Keep it on loopback and place `DATA_ROOT` on a persistent disk. Set `FRONTEND_URL` to the exact local origin if you change the frontend port.
 
 ## Job lifecycle and recovery
 
 - Waiting jobs and steps use `await`; `running` means a tool slot has been granted. A job returns to `await` if its next tool has no free slot.
-- For each user, jobs across workflows with the same **Command** share a FIFO queue. The lowest **Max concurrent runs** among active jobs governs new admissions. Saved workflows without active jobs do not contribute. Lowering a limit leaves existing processes running.
+- Jobs across workflows with the same **Command** share a FIFO queue. The lowest **Max concurrent runs** among active jobs governs new admissions. Saved workflows without active jobs do not contribute. Lowering a limit leaves existing processes running.
 - Individual jobs can be cancelled and rerun while siblings continue. Reruns resume at the first unfinished step, reuse successful upstream outputs, and keep new outputs/logs in separate attempt folders. Missing prerequisite files produce a skipped result instead of an apparently running job.
 - New runs retain a workflow snapshot. Legacy runs validate their step IDs against the current workflow before rerunning and retain a snapshot after the first accepted rerun.
 - Run **one backend per DATA_ROOT**, on Linux. An owner file rejects a second live backend. On startup, interrupted active jobs are marked `cancelled` before the API opens; successful results are retained. Existing `pending`/`waiting` records are normalized automatically. Recovery does not restart commands; use Rerun.

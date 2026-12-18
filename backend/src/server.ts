@@ -6,10 +6,8 @@ import morgan from "morgan";
 import { corsOptions } from "./config/cors";
 import { env } from "./config/env";
 import { errorHandler } from "./middleware/errorHandler";
-import { authRouter } from "./routes/auth.routes";
-import { filesRouter } from "./routes/files.routes";
-import { projectsRouter } from "./routes/projects.routes";
 import { runsRouter } from "./routes/runs.routes";
+import { nodeLibraryRouter } from "./routes/nodeLibrary.routes";
 import { workflowsRouter } from "./routes/workflows.routes";
 import { fileStorageService } from "./services/fileStorage.service";
 import { socketService } from "./services/socket.service";
@@ -33,11 +31,9 @@ async function main() {
     res.json({ ok: true });
   });
 
-  app.use("/api/auth", authRouter);
-  app.use("/api/projects", projectsRouter);
   app.use("/api/workflows", workflowsRouter);
   app.use("/api/runs", runsRouter);
-  app.use("/api/files", filesRouter);
+  app.use("/api/node-library", nodeLibraryRouter);
   app.use(errorHandler);
 
   const server = http.createServer(app);
@@ -60,7 +56,7 @@ async function main() {
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 
-  server.listen(env.PORT, () => {
+  server.listen(env.PORT, "127.0.0.1", () => {
     console.log(`Backend listening on http://localhost:${env.PORT}`);
   });
 }

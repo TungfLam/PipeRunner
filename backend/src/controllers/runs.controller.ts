@@ -1,6 +1,6 @@
+import { previewTypeForPath } from "../utils/preview";
 import type { Response } from "express";
 import { z } from "zod";
-import type { AuthenticatedRequest } from "../middleware/auth";
 import { RunModel } from "../models/Run";
 import { WorkflowModel } from "../models/Workflow";
 import { fileStorageService, sanitizeFileName } from "../services/fileStorage.service";
@@ -34,73 +34,61 @@ const rerunBodySchema = z.object({
 
 const cancelBodySchema = z.object({ itemIds: z.array(z.string().min(1).max(255)).min(1).max(10000).optional() });
 
-function parseJsonField(value: unknown) {
-  if (typeof value !== "string") {
-    return value;
-  }
-  if (!value.trim()) {
-    return undefined;
-  }
-  return JSON.parse(value);
-}
-
-export const createRun = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
-  const body = runBodySchema.parse({
-    inputs: parseJsonField(req.body.inputs),
-    textInputs: parseJsonField(req.body.textInputs),
-    exportDirs: parseJsonField(req.body.exportDirs),
-    exportRoot: req.body.exportRoot,
-    params: parseJsonField(req.body.params)
-  });
+export const createRun = asyncHandler(async (req, res: Response) => {
+  if (!req.is("application/json")) throw new HttpError(415, "Use application/json");
+  const body = runBodySchema.parse(req.body);
   const run = await workflowRunnerService.startRun({
-    userId: req.user.id,
     workflowId: req.params.workflowId,
     selectedInputs: body.inputs,
     textInputs: body.textInputs,
     exportDirs: body.exportDirs,
     exportRoot: body.exportRoot,
-    uploadedFiles: Array.isArray(req.files) ? req.files : [],
     params: body.params
   });
   res.status(201).json({ run });
 });
 
-export const listWorkflowRuns = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
-  const workflow = await WorkflowModel.findOne({ _id: req.params.workflowId, userId: req.user.id }).select("_id").lean();
-  if (!workflow) {
-    throw new HttpError(404, "Workflow not found");
-  }
-  const filter: Record<string, unknown> = { workflowId: workflow._id, userId: req.user.id };
-  if (typeof req.query.status === "string" && req.query.status) {
-    filter.status = ["pending", "waiting"].includes(req.query.status) ? "await" : req.query.status;
-  }
-  const runs = await RunModel.find(filter).sort({ createdAt: -1 }).limit(100).lean();
-  const runsWithStorage = await Promise.all(
-    runs.map(async (run) => {
-      const fallbackSize = [...(run.inputFiles || []), ...(run.outputFiles || [])].reduce(
-        (total, file) => total + (file.size || 0),
-        0
-      );
-      const storageBytes = run.workingDir
-        ? await fileStorageService.estimateRelativePathSize(req.user.id, run.workingDir).catch(() => fallbackSize)
-        : fallbackSize;
-      return { ...run, storageBytes };
-    })
-  );
-  res.json({ runs: runsWithStorage });
+export const listRunHistory = asyncHandler(async (req, res) => {
+  const { page, status } = z.object({
+    page: z.coerce.number().int().min(0).max(10_000_000).default(0),
+    status: z.enum(["await", "running", "success", "failed", "cancelled"]).optional()
+  }).parse(req.query);
+  const pageSize = 25;
+  const filter = status ? { status } : {};
+  const [total, runs] = await Promise.all([
+    RunModel.countDocuments(filter),
+    RunModel.find(filter).sort({ createdAt: -1, _id: -1 }).skip(page * pageSize).limit(pageSize)
+      .select("workflowId workflowSnapshot.name status createdAt startedAt finishedAt workingDir steps.nodeId inputFiles.size outputFiles.size").lean()
+  ]);
+  const workflows = await WorkflowModel.find({ _id: { $in: runs.map((run) => run.workflowId) } }).select("name").lean();
+  const names = new Map(workflows.map((workflow) => [String(workflow._id), workflow.name]));
+  const summaries = await Promise.all(runs.map(async (run) => {
+    const fallbackSize = [...(run.inputFiles || []), ...(run.outputFiles || [])]
+      .reduce((total, file) => total + (file.size || 0), 0);
+    const storageBytes = run.workingDir
+      ? await fileStorageService.estimateRelativePathSize(run.workingDir).catch(() => fallbackSize)
+      : fallbackSize;
+    return {
+      _id: run._id, workflowId: run.workflowId, status: run.status,
+      workflowName: run.workflowSnapshot?.name || names.get(String(run.workflowId)) || "Workflow",
+      createdAt: run.createdAt, startedAt: run.startedAt, finishedAt: run.finishedAt,
+      storageBytes, stepCount: run.steps?.length || 0, outputCount: run.outputFiles?.length || 0
+    };
+  }));
+  res.json({ runs: summaries, total, pageSize });
 });
 
-export const getRun = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
-  const run = await RunModel.findOne({ _id: req.params.runId, userId: req.user.id }).lean();
+export const getRun = asyncHandler(async (req, res: Response) => {
+  const run = await RunModel.findOne({ _id: req.params.runId }).lean();
   if (!run) {
     throw new HttpError(404, "Run not found");
   }
   res.json({ run });
 });
 
-export const cancelRun = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+export const cancelRun = asyncHandler(async (req, res: Response) => {
   const body = cancelBodySchema.parse(req.body || {});
-  res.json(await workflowRunnerService.cancelRun(req.user.id, req.params.runId, body.itemIds));
+  res.json(await workflowRunnerService.cancelRun(req.params.runId, body.itemIds));
 });
 
 const stopAfterBodySchema = z.object({
@@ -108,22 +96,22 @@ const stopAfterBodySchema = z.object({
   expectedAttemptId: z.string().min(1).max(255).nullable()
 });
 
-export const setJobStopAfter = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+export const setJobStopAfter = asyncHandler(async (req, res: Response) => {
   const { nodeId, expectedAttemptId } = stopAfterBodySchema.parse(req.body);
-  const run = await workflowRunnerService.setJobStopAfter(req.user.id, req.params.runId, req.params.itemId, nodeId, expectedAttemptId);
+  const run = await workflowRunnerService.setJobStopAfter(req.params.runId, req.params.itemId, nodeId, expectedAttemptId);
   res.json({ run });
 });
 
-export const rerunRunFromStep = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+export const rerunRunFromStep = asyncHandler(async (req, res: Response) => {
   const body = rerunBodySchema.parse(req.body || {});
-  res.json(await workflowRunnerService.rerunFromNode(req.user.id, req.params.runId, body.nodeId, body.itemId, body.itemIds,
+  res.json(await workflowRunnerService.rerunFromNode(req.params.runId, body.nodeId, body.itemId, body.itemIds,
     body.mode ? { expectedAttemptId: body.expectedAttemptId ?? null } : undefined));
 });
 
-export const bulkDeleteRuns = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+export const bulkDeleteRuns = asyncHandler(async (req, res: Response) => {
   const { runIds } = bulkDeleteRunsSchema.parse(req.body);
   const uniqueRunIds = Array.from(new Set(runIds));
-  const runs = await RunModel.find({ _id: { $in: uniqueRunIds }, userId: req.user.id }).lean();
+  const runs = await RunModel.find({ _id: { $in: uniqueRunIds } }).lean();
   const runById = new Map(runs.map((run) => [String(run._id), run]));
 
   const deleted: string[] = [];
@@ -142,22 +130,22 @@ export const bulkDeleteRuns = asyncHandler<AuthenticatedRequest>(async (req, res
     }
 
     if (run.workingDir) {
-      await fileStorageService.removeRelativePath(req.user.id, run.workingDir);
+      await fileStorageService.removeRelativePath(run.workingDir);
     }
-    await RunModel.deleteOne({ _id: runId, userId: req.user.id });
+    await RunModel.deleteOne({ _id: runId });
     deleted.push(runId);
   }
 
   res.json({ deleted, skipped });
 });
 
-export const getRunLogs = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+export const getRunLogs = asyncHandler(async (req, res: Response) => {
   const query = z.object({
     nodeId: z.string().max(255).optional(), itemId: z.string().max(255).optional(), attemptId: z.string().max(255).optional(),
     cursor: z.coerce.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     before: z.coerce.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional()
   }).parse(req.query);
-  const run = await RunModel.findOne({ _id: req.params.runId, userId: req.user.id }).lean();
+  const run = await RunModel.findOne({ _id: req.params.runId }).lean();
   if (!run) {
     throw new HttpError(404, "Run not found");
   }
@@ -181,8 +169,7 @@ export const getRunLogs = asyncHandler<AuthenticatedRequest>(async (req, res: Re
       if (!logPath) {
         return { itemId: source.itemId, nodeId: source.step.nodeId, attemptId: source.step.attemptId, log: "", startCursor: 0, nextCursor: 0, totalBytes: 0, hasMore: false };
       }
-      fileStorageService.assertUserOwnsPath(req.user.id, logPath);
-      const window = await readLogWindow(fileStorageService.resolveRelativePath(logPath), {
+      const window = await readLogWindow(await fileStorageService.resolveRunPath(run.workingDir, logPath), {
         cursor: query.cursor, before: query.before, complete: !isActiveStatus(source.step.status),
         limit: Math.max(4, Math.floor(256 * 1024 / Math.max(1, logSources.length)))
       });
@@ -194,24 +181,48 @@ export const getRunLogs = asyncHandler<AuthenticatedRequest>(async (req, res: Re
   res.json({ logs });
 });
 
-export const getRunFiles = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
-  const run = await RunModel.findOne({ _id: req.params.runId, userId: req.user.id }).select("inputFiles outputFiles").lean();
+export const getRunFiles = asyncHandler(async (req, res: Response) => {
+  const run = await RunModel.findOne({ _id: req.params.runId }).select("inputFiles outputFiles").lean();
   if (!run) {
     throw new HttpError(404, "Run not found");
   }
   res.json({ inputFiles: run.inputFiles || [], outputFiles: run.outputFiles || [] });
 });
 
-export const downloadRunFile = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
-  const relativePath = String(req.query.path || "");
-  fileStorageService.assertUserOwnsPath(req.user.id, relativePath);
+async function runFilePath(runId: string, relativePath: string) {
   const run = await RunModel.findOne({
-    _id: req.params.runId,
-    userId: req.user.id,
-    $or: [{ "inputFiles.relativePath": relativePath }, { "outputFiles.relativePath": relativePath }, { "steps.logPath": relativePath }, { "items.steps.logPath": relativePath }, { "items.archivedLogs.logPath": relativePath }]
+    _id: runId,
+    $or: [{ "inputFiles.relativePath": relativePath }, { "outputFiles.relativePath": relativePath }, { "items.inputFiles.relativePath": relativePath }, { "items.outputFiles.relativePath": relativePath }, { "steps.logPath": relativePath }, { "items.steps.logPath": relativePath }, { "items.archivedLogs.logPath": relativePath }]
   }).lean();
   if (!run) {
     throw new HttpError(404, "Run file not found");
   }
-  res.download(fileStorageService.resolveRelativePath(relativePath));
+  return fileStorageService.resolveRunPath(run.workingDir, relativePath);
+}
+
+export const downloadRunFile = asyncHandler(async (req, res) => {
+  res.download(await runFilePath(req.params.runId, String(req.query.path || "")));
+});
+
+export const previewRunFile = asyncHandler(async (req, res) => {
+  const relativePath = String(req.query.path || "");
+  const absolutePath = await runFilePath(req.params.runId, relativePath);
+  const preview = previewTypeForPath(absolutePath);
+  if (!preview) throw new HttpError(415, "File type is not previewable");
+  if (preview === "text" || preview === "json") {
+    res.type(preview === "text" ? "text/plain" : "application/json").send(await fileStorageService.readText(relativePath));
+    return;
+  }
+  res.sendFile(absolutePath);
+});
+
+
+export const listRecentRuns = asyncHandler(async (_req, res) => {
+  const runs = await RunModel.find().sort({ createdAt: -1 }).limit(10)
+    .select("workflowId status createdAt workflowSnapshot.name").lean();
+  const workflows = await WorkflowModel.find({ _id: { $in: runs.map((run) => run.workflowId) } }).select("name").lean();
+  const names = new Map(workflows.map((workflow) => [String(workflow._id), workflow.name]));
+  res.json({ runs: runs.map(({ _id, workflowId, status, createdAt, workflowSnapshot }) => ({
+    _id, workflowId, status, createdAt, workflowName: workflowSnapshot?.name || names.get(String(workflowId)) || "Workflow"
+  })) });
 });

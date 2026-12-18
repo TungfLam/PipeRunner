@@ -50,6 +50,7 @@ export const workflowEdgeSchema = z.object({
 });
 
 export const workflowGraphSchema = z.object({
+  executionOrder: z.array(z.string().min(1)).nullable().optional(),
   nodes: z.array(workflowNodeSchema).default([]),
   edges: z.array(workflowEdgeSchema).default([])
 });

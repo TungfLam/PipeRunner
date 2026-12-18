@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import fsSync, { createWriteStream } from "fs";
 import fs from "fs/promises";
 import { finished } from "stream/promises";
@@ -5,12 +6,12 @@ import path from "path";
 import { randomUUID } from "crypto";
 import type { Express } from "express";
 import { Types } from "mongoose";
-import { ProjectModel } from "../models/Project";
 import { RunModel } from "../models/Run";
 import { WorkflowModel } from "../models/Workflow";
 import type { RunInputValue, RunItem, RunStep, StoredFile, WorkflowEdge, WorkflowNode, WorkflowOutputDefinition } from "../types/domain";
 import { HttpError } from "../utils/httpError";
 import { previewTypeForPath } from "../utils/preview";
+import { resolveExecutionOrder, validateExecutionOrder } from "../utils/executionOrder";
 import { workflowGraphSchema } from "../utils/validation";
 import { repairWorkflowGraphHandles } from "../utils/workflowHandles";
 import { fileStorageService, sanitizeFileName } from "./fileStorage.service";
@@ -21,10 +22,10 @@ import { fileFingerprint, removeRewindFiles } from "./rewindFiles";
 import { runSupervisedCommand, stopOwnedProcess } from "./processRunner";
 
 interface StartRunInput {
-  userId: string; workflowId: string; selectedInputs: Record<string, string | string[]>;
+  params: Record<string, string | number | boolean>;
+  workflowId: string; selectedInputs: Record<string, string | string[]>;
   exportRoot?: string;
   textInputs: Record<string, string[]>; exportDirs: Record<string, string[]>;
-  uploadedFiles: Express.Multer.File[]; params: Record<string, string | number | boolean>;
 }
 interface RunDirs { runDir: string; inputDir: string; outputDir: string; tempDir: string; logsDir: string }
 interface PreparedRunItem {
@@ -33,9 +34,9 @@ interface PreparedRunItem {
 }
 interface ResolvedValues { stepByName: Record<string, string>; templateByName: Record<string, string> }
 interface NodeOutputValues extends ResolvedValues {}
-interface Graph { name?: string; nodes: WorkflowNode[]; edges: WorkflowEdge[] }
+interface Graph { name?: string; executionOrder?: string[] | null; nodes: WorkflowNode[]; edges: WorkflowEdge[] }
 interface StoredRun {
-  _id: unknown; userId: unknown; projectId: unknown; workflowId: unknown;
+  _id: unknown; workflowId: unknown;
   status: string; items: RunItem[]; steps: RunStep[]; inputFiles: StoredFile[]; outputFiles: StoredFile[];
   workingDir?: string; startedAt?: Date; finishedAt?: Date; errorMessage?: string;
   workflowSnapshot?: Graph; params: Record<string, string | number | boolean>; revision?: number;
@@ -48,7 +49,7 @@ interface CommandLimit {
 type ExecutionInput = Omit<Execution, "controller" | "done" | "commandLimits">;
 
 interface Execution {
-  runId: string; userId: string; workflowId: string; item: PreparedRunItem; attemptId: string;
+  runId: string; workflowId: string; item: PreparedRunItem; attemptId: string;
   controller: AbortController; done: Promise<void>; graph: Graph; order: WorkflowNode[];
   commandLimits: Map<string, CommandLimit>;
   startIndex: number; previousSteps: RunStep[]; outputs: StoredFile[]; failure?: Error;
@@ -61,8 +62,8 @@ export class WorkflowRunnerService {
   private shuttingDown = false;
   private workflowLimits = new Map<string, { version: number; nodes: Map<string, CommandLimit> }>();
 
-  private commandKey(userId: string, node: WorkflowNode) {
-    return JSON.stringify([userId, node.toolConfig.bin.trim()]);
+  private commandKey(node: WorkflowNode) {
+    return node.toolConfig.bin.trim();
   }
 
   private refreshCommandLimits(keys: Set<string>) {
@@ -87,18 +88,18 @@ export class WorkflowRunnerService {
     try { return await next; }
     finally { if (this.locks.get(runId) === next) this.locks.delete(runId); }
   }
-  private async readRun(userId: string, runId: string) {
-    const run = await RunModel.findOne({ _id: runId, userId }).lean();
+  private async readRun(runId: string) {
+    const run = await RunModel.findOne({ _id: runId }).lean();
     if (!run) throw new HttpError(404, "Run not found");
     const stored = run as unknown as StoredRun;
     stored.items ||= []; stored.steps ||= []; stored.inputFiles ||= []; stored.outputFiles ||= []; stored.params ||= {};
     return stored;
   }
   /** All item mutations and aggregation are serialized; never hold this lock while a command runs. */
-  private async mutate(userId: string, runId: string, itemId: string | undefined,
+  private async mutate(runId: string, itemId: string | undefined,
     attemptId: string | undefined, change: (run: StoredRun, item?: RunItem) => void) {
     return this.locked(runId, async () => {
-      const run = await this.readRun(userId, runId);
+      const run = await this.readRun(runId);
       const item = itemId ? run.items.find((value) => value.itemId === itemId) : undefined;
       if (itemId && (!item || (attemptId && item.attemptId !== attemptId))) return run;
       change(run, item);
@@ -123,7 +124,7 @@ export class WorkflowRunnerService {
       finishedAt: run.finishedAt, errorMessage: run.errorMessage, workflowSnapshot: run.workflowSnapshot };
     const unset = Object.fromEntries(Object.entries(values).filter(([, value]) => value === undefined).map(([key]) => [key, ""]));
     const set = Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined));
-    await RunModel.updateOne({ _id: run._id, userId: run.userId }, { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) });
+    await RunModel.updateOne({ _id: run._id }, { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) });
     socketService.emitToRun(String(run._id), "run:patch", {
       runId: String(run._id), revision: run.revision,
       run: { status: run.status, startedAt: run.startedAt || null, finishedAt: run.finishedAt || null, errorMessage: run.errorMessage || null },
@@ -134,16 +135,16 @@ export class WorkflowRunnerService {
       await fileStorageService.writeManifest(fileStorageService.resolveRelativePath(run.workingDir), run).catch((error) => console.error("Manifest write failed", error));
     }
   }
-  updateLimits(userId: string, workflowId: string, nodes: WorkflowNode[], updatedAt?: Date) {
-    const key = JSON.stringify([userId, workflowId]);
+  updateLimits(workflowId: string, nodes: WorkflowNode[], updatedAt?: Date) {
+    const key = workflowId;
     const version = updatedAt ? new Date(updatedAt).getTime() : 0;
     if (version < (this.workflowLimits.get(key)?.version ?? 0)) return;
     const limits = new Map(nodes.filter((node) => node.type !== "fileInput").map((node) =>
-      [node.id, { key: this.commandKey(userId, node), limit: node.toolConfig.maxConcurrent ?? 1 }]));
+      [node.id, { key: this.commandKey(node), limit: node.toolConfig.maxConcurrent ?? 1 }]));
     this.workflowLimits.set(key, { version, nodes: limits });
     const affected = new Set<string>();
     for (const execution of this.executions.values()) {
-      if (execution.userId !== userId || execution.workflowId !== workflowId) continue;
+      if (execution.workflowId !== workflowId) continue;
       for (const [id, previous] of execution.commandLimits) {
         const next = limits.get(id);
         if (next?.key !== previous.key || previous.limit === next.limit) continue;
@@ -155,18 +156,52 @@ export class WorkflowRunnerService {
   }
   async startRun(input: StartRunInput) {
     if (this.shuttingDown) throw new HttpError(503, "Backend is shutting down");
-    const workflow = await WorkflowModel.findOne({ _id: input.workflowId, userId: input.userId }).lean();
+    const workflow = await WorkflowModel.findOne({ _id: input.workflowId }).lean();
     if (!workflow) throw new HttpError(404, "Workflow not found");
-    if (!await ProjectModel.exists({ _id: workflow.projectId, userId: input.userId })) throw new HttpError(404, "Project not found");
     const graph: Graph = { ...repairWorkflowGraphHandles(workflowGraphSchema.parse(workflow)), name: workflow.name };
-    const order = this.resolveExecutionOrder(graph.nodes, graph.edges);
+    let order: WorkflowNode[];
+    try {
+      if (graph.executionOrder) validateExecutionOrder(graph.nodes, graph.edges, graph.executionOrder);
+      order = resolveExecutionOrder(graph.nodes, graph.edges, graph.executionOrder ?? undefined);
+    } catch (error) {
+      throw new HttpError(400, (error as Error).message);
+    }
+    graph.executionOrder = order.map((node) => node.id);
     if (!order.length) throw new HttpError(400, "Workflow has no steps");
+    const fileInputs = new Map<string, string[]>();
+    const connected = new Set(graph.edges.map((edge) => `${edge.target}:${edge.targetHandle || ""}`));
+    for (const node of graph.nodes) {
+      if (node.type === "fileInput") {
+        for (const output of node.outputs) {
+          if (output.type === "file") fileInputs.set(output.name, output.extension ? [output.extension] : []);
+        }
+      } else {
+        for (const definition of node.inputs) {
+          if (definition.type === "file" && !connected.has(`${node.id}:${definition.name}`)) {
+            fileInputs.set(definition.name, definition.accept || []);
+          }
+        }
+      }
+    }
+    for (const [name, values] of Object.entries(input.selectedInputs)) {
+      const extensions = fileInputs.get(name);
+      if (!extensions) throw new HttpError(400, `Unknown file input: ${name}`);
+      for (const file of Array.isArray(values) ? values : [values]) {
+        if (!path.isAbsolute(file)) throw new HttpError(400, `File input "${name}" requires an absolute path`);
+        if (extensions.length && !extensions.some((ext) => file.toLowerCase().endsWith(`.${ext.replace(/^\./, "").toLowerCase()}`))) {
+          throw new HttpError(400, `File input "${name}" accepts: ${extensions.join(", ")}`);
+        }
+        const stat = await fs.stat(file).catch(() => undefined);
+        if (!stat?.isFile()) throw new HttpError(400, `Input file not found or unreadable: ${file}`);
+        await fs.access(file, fsConstants.R_OK).catch(() => { throw new HttpError(400, `Cannot read input file: ${file}`); });
+      }
+    }
     const runId = String(new Types.ObjectId());
-    const dirs = await fileStorageService.createRunDirs(input.userId, String(workflow.projectId), runId);
+    const dirs = await fileStorageService.createRunDirs(runId);
     let prepared: PreparedRunItem[];
     try { prepared = await this.prepareRunItems({ ...input, runDir: dirs.runDir, steps: [] }); }
     catch (error) {
-      await fileStorageService.removeRelativePath(input.userId, fileStorageService.relativeFromAbsolute(dirs.runDir)).catch(() => undefined);
+      await fileStorageService.removeRelativePath(fileStorageService.relativeFromAbsolute(dirs.runDir)).catch(() => undefined);
       throw error;
     }
     if (this.shuttingDown) throw new HttpError(503, "Backend is shutting down");
@@ -177,19 +212,19 @@ export class WorkflowRunnerService {
         inputFiles: item.inputFiles, inputValues: item.inputValues, outputFiles: [],
         steps: order.map((node) => ({ nodeId: node.id, label: node.label, status: "await", attemptId })) };
     });
-    const latest = await WorkflowModel.findOne({ _id: input.workflowId, userId: input.userId }).lean();
-    this.updateLimits(input.userId, input.workflowId, latest ? workflowGraphSchema.parse(latest).nodes : graph.nodes, latest?.updatedAt);
-    await RunModel.create({ _id: runId, userId: input.userId, projectId: workflow.projectId,
+    const latest = await WorkflowModel.findOne({ _id: input.workflowId }).lean();
+    this.updateLimits(input.workflowId, latest ? workflowGraphSchema.parse(latest).nodes : graph.nodes, latest?.updatedAt);
+    await RunModel.create({ _id: runId,
       workflowId: workflow._id, workflowSnapshot: graph, status: "await", revision: 0,
       workingDir: fileStorageService.relativeFromAbsolute(dirs.runDir),
       inputFiles: prepared.flatMap((item) => item.inputFiles), outputFiles: [], steps: aggregateSteps(items), items, params: input.params });
-    this.launchBatch(prepared.map((item) => ({ runId, userId: input.userId, workflowId: input.workflowId,
+    this.launchBatch(prepared.map((item) => ({ runId, workflowId: input.workflowId,
       item, attemptId: items[item.index].attemptId!, graph, order, startIndex: 0, previousSteps: [], outputs: [] })));
-    return this.readRun(input.userId, runId);
+    return this.readRun(runId);
   }
-  async setJobStopAfter(userId: string, runId: string, itemId: string, nodeId: string | null, expectedAttemptId: string | null) {
+  async setJobStopAfter(runId: string, itemId: string, nodeId: string | null, expectedAttemptId: string | null) {
     return this.locked(runId, async () => {
-      const run = await this.readRun(userId, runId);
+      const run = await this.readRun(runId);
       const item = run.items.find((candidate) => candidate.itemId === itemId);
       if (!item) throw new HttpError(404, "Job not found");
       const execution = this.executions.get(this.key(runId, itemId));
@@ -213,11 +248,11 @@ export class WorkflowRunnerService {
     });
   }
 
-  async cancelRun(userId: string, runId: string, itemIds?: string[]) {
+  async cancelRun(runId: string, itemIds?: string[]) {
     const acceptedItemIds: string[] = [];
     const skipped: BatchResult["skipped"] = [];
     const contexts: Execution[] = [];
-    await this.mutate(userId, runId, undefined, undefined, (run) => {
+    await this.mutate(runId, undefined, undefined, (run) => {
       for (const itemId of [...new Set(itemIds || run.items.filter((item) => isActiveStatus(item.status)).map((item) => item.itemId))]) {
         const item = run.items.find((value) => value.itemId === itemId);
         if (!item) { skipped.push({ itemId, reason: "not_found" }); continue; }
@@ -238,21 +273,21 @@ export class WorkflowRunnerService {
       }
     });
     await Promise.all(contexts.map((execution) => execution.done));
-    return { run: await this.readRun(userId, runId), acceptedItemIds, skipped };
+    return { run: await this.readRun(runId), acceptedItemIds, skipped };
   }
-  async rerunFromNode(userId: string, runId: string, nodeId?: string, itemId?: string, itemIds?: string[],
+  async rerunFromNode(runId: string, nodeId?: string, itemId?: string, itemIds?: string[],
     rewind?: { expectedAttemptId: string | null }) {
     if (this.shuttingDown) throw new HttpError(503, "Backend is shutting down");
     const acceptedItemIds: string[] = [];
     const warnings: string[] = [];
     const skipped: BatchResult["skipped"] = [];
     await this.locked(runId, async () => {
-      const run = await this.readRun(userId, runId);
-      const current = await WorkflowModel.findOne({ _id: run.workflowId, userId }).lean();
+      const run = await this.readRun(runId);
+      const current = await WorkflowModel.findOne({ _id: run.workflowId }).lean();
       const graph = run.workflowSnapshot || (current ? { ...repairWorkflowGraphHandles(workflowGraphSchema.parse(current)), name: current.name } : undefined);
       if (!graph) throw new HttpError(404, "Workflow configuration not found");
-      const order = this.resolveExecutionOrder(graph.nodes, graph.edges);
-      this.updateLimits(userId, String(run.workflowId), current ? workflowGraphSchema.parse(current).nodes : graph.nodes, current?.updatedAt);
+      const graphNodes = new Map(graph.nodes.map((node) => [node.id, node]));
+      this.updateLimits(String(run.workflowId), current ? workflowGraphSchema.parse(current).nodes : graph.nodes, current?.updatedAt);
       if (!run.items.length && run.workingDir) {
         run.items = [{ itemId: "legacy", index: 0, label: "Job 1", status: run.status as RunItem["status"],
           workingDir: run.workingDir, steps: run.steps, inputFiles: run.inputFiles, outputFiles: run.outputFiles }];
@@ -272,16 +307,18 @@ export class WorkflowRunnerService {
           }
           if (!item.workingDir) throw new Error("Job has no working directory");
           const byNode = new Map(item.steps.map((step) => [step.nodeId, step]));
-          const stepsMatch = order.length === item.steps.length && order.every((node, index) =>
-            rewind ? item.steps[index]?.nodeId === node.id : byNode.has(node.id));
-          if ((rewind || !run.workflowSnapshot) && !stepsMatch) {
-            throw new Error("Workflow structure changed; restore the original workflow or start a new run");
+          const recordedOrder = item.steps.map((step) => step.nodeId);
+          try {
+            validateExecutionOrder(graph.nodes, graph.edges, recordedOrder);
+          } catch {
+            throw new Error("Workflow structure changed; restore a compatible workflow or start a new run");
           }
+          const order = recordedOrder.map((id) => graphNodes.get(id)!);
+          if (!run.workflowSnapshot) graph.executionOrder = recordedOrder;
           const blocked = order.findIndex((node) => byNode.get(node.id)?.status !== "success");
           const startIndex = nodeId ? order.findIndex((node) => node.id === nodeId) : blocked;
           if (startIndex < 0 || (blocked >= 0 && startIndex > blocked)) throw new Error("Rerun from the first failed or cancelled step first");
           for (const file of item.inputFiles || []) {
-            fileStorageService.assertUserOwnsPath(userId, file.relativePath);
             await fs.access(fileStorageService.resolveRelativePath(file.relativePath));
           }
           for (const node of order.slice(0, startIndex)) {
@@ -290,7 +327,6 @@ export class WorkflowRunnerService {
             for (const output of node.outputs.filter((output) => output.type === "file")) {
               const relative = step.outputs?.[output.name];
               if (!relative) throw new Error(`Missing previous output ${node.label}/${output.name}`);
-              fileStorageService.assertUserOwnsPath(userId, relative);
               await fs.access(fileStorageService.resolveRelativePath(relative));
             }
           }
@@ -307,7 +343,7 @@ export class WorkflowRunnerService {
             item.pendingRewindNodeId = nodeId;
             run.workflowSnapshot ||= graph;
             await this.persist(run, [id]);
-            warnings.push(...await removeRewindFiles(userId, item, retainedPaths, discarded));
+            warnings.push(...await removeRewindFiles(item, retainedPaths, discarded));
             item.archivedLogs = [...(item.archivedLogs || []), ...discarded.flatMap(({ step }) =>
               step.logPath ? [{ nodeId: step.nodeId, label: step.label, logPath: step.logPath }] : [])];
             delete item.pendingRewindNodeId;
@@ -317,7 +353,7 @@ export class WorkflowRunnerService {
           delete item.stopAfterNodeId;
           delete item.startedAt; delete item.finishedAt; delete item.errorMessage; delete item.cancelRequestedAt; delete item.waitReason; delete item.process;
           acceptedItemIds.push(id);
-          launch.push({ runId, userId, workflowId: String(run.workflowId), graph, order, attemptId, startIndex, previousSteps, outputs,
+          launch.push({ runId, workflowId: String(run.workflowId), graph, order, attemptId, startIndex, previousSteps, outputs,
             item: { itemId: id, index: item.index, label: item.label, dirs,
               inputFiles: (item.inputFiles || []).map((file) => this.normalizeStoredFile(file)), inputValues: item.inputValues || [], exportDir: item.exportDir } });
         } catch (error) { skipped.push({ itemId: id, reason: error instanceof Error ? error.message : "Rerun failed" }); }
@@ -330,17 +366,17 @@ export class WorkflowRunnerService {
         this.launchBatch(launch);
       }
     });
-    return { run: await this.readRun(userId, runId), acceptedItemIds, skipped,
+    return { run: await this.readRun(runId), acceptedItemIds, skipped,
       ...(warnings.length ? { warnings } : {}) };
   }
   private launchBatch(inputs: ExecutionInput[]) {
     const affected = new Set<string>();
     const executions = inputs.map((input): Execution => {
-      const latest = this.workflowLimits.get(JSON.stringify([input.userId, input.workflowId]))?.nodes;
+      const latest = this.workflowLimits.get(input.workflowId)?.nodes;
       const commandLimits = new Map<string, CommandLimit>();
       for (const node of input.order.slice(input.startIndex)) {
         if (node.type === "fileInput") continue;
-        const key = this.commandKey(input.userId, node);
+        const key = this.commandKey(node);
         const current = latest?.get(node.id);
         const limit = current?.key === key ? current.limit : node.toolConfig.maxConcurrent ?? 1;
         commandLimits.set(node.id, { key, limit });
@@ -363,7 +399,7 @@ export class WorkflowRunnerService {
     }
   }
   private async changeItem(execution: Execution, change: (item: RunItem) => void) {
-    return this.mutate(execution.userId, execution.runId, execution.item.itemId, execution.attemptId, (_run, item) => {
+    return this.mutate(execution.runId, execution.item.itemId, execution.attemptId, (_run, item) => {
       if (item!.status === "cancelled" && !execution.controller.signal.aborted) {
         execution.controller.abort(new Error("Job cancelled"));
         return;
@@ -396,7 +432,7 @@ export class WorkflowRunnerService {
   }
 
   private async executeItem(execution: Execution) {
-    const { item, order, graph, controller, runId, userId } = execution;
+    const { item, order, graph, controller, runId } = execution;
     const files = new Map(item.inputFiles.map((file) => [file.name, file.relativePath]));
     const texts = new Map(item.inputValues.map((value) => [value.name, value.value]));
     const nodeOutputs = new Map<string, NodeOutputValues>();
@@ -414,7 +450,7 @@ export class WorkflowRunnerService {
         const node = order[index];
         if (node.type === "fileInput") {
           const outputs = this.resolveInputNode(node, files, texts);
-          await this.copyAutoDownloadFiles({ runId, userId, itemId: item.itemId, node, exportDir: item.exportDir,
+          await this.copyAutoDownloadFiles({ runId, itemId: item.itemId, node, exportDir: item.exportDir,
             execution, stepIndex: index, resolvedInputs: { stepByName: {}, templateByName: {} }, resolvedOutputs: { relativeByName: outputs.stepByName, absoluteByName: outputs.templateByName } });
           controller.signal.throwIfAborted();
           if (await this.completeStep(execution, index, { startedAt: new Date(), outputs: outputs.stepByName })) return;
@@ -422,7 +458,7 @@ export class WorkflowRunnerService {
           continue;
         }
         await this.changeItem(execution, (current) => { current.status = "await"; current.waitReason = `Waiting for a ${node.toolConfig.bin.trim()} slot`; });
-        const release = await executionScheduler.acquire(this.commandKey(userId, node), controller.signal);
+        const release = await executionScheduler.acquire(this.commandKey(node), controller.signal);
         try {
           controller.signal.throwIfAborted();
           const inputs = this.resolveNodeInputs(node, graph.edges, nodeOutputs, files, texts);
@@ -456,10 +492,10 @@ export class WorkflowRunnerService {
   }
   private async runNode(execution: Execution, index: number, inputs: ResolvedValues,
     outputs: { relativeByName: Record<string, string>; absoluteByName: Record<string, string> }) {
-    const { item, controller, runId, userId, attemptId } = execution;
+    const { item, controller, runId, attemptId } = execution;
     const node = execution.order[index];
     const scope = { inputs: inputs.templateByName, outputs: outputs.absoluteByName,
-      params: { ...(node.defaultParams || {}), ...(await this.readRun(userId, runId)).params },
+      params: { ...(node.defaultParams || {}), ...(await this.readRun(runId)).params },
       runDir: item.dirs.runDir, inputDir: item.dirs.inputDir, outputDir: item.dirs.outputDir, tempDir: item.dirs.tempDir };
     const bin = this.resolveTemplate(node.toolConfig.bin.trim(), scope, node.label);
     const args = node.toolConfig.args.map((arg) => this.resolveTemplate(arg, scope, node.label));
@@ -495,7 +531,7 @@ export class WorkflowRunnerService {
       write(`[runner] ${error instanceof Error ? error.message : "Command failed"}\n`);
       throw error;
     } finally { log.end(); await completion; notify(); }
-    await this.copyAutoDownloadFiles({ runId, userId, itemId: item.itemId, node, exportDir: item.exportDir,
+    await this.copyAutoDownloadFiles({ runId, itemId: item.itemId, node, exportDir: item.exportDir,
       execution, stepIndex: index, resolvedInputs: inputs, resolvedOutputs: outputs, logPath });
     controller.signal.throwIfAborted();
     await this.changeItem(execution, (current) => { delete current.process; });
@@ -530,17 +566,14 @@ export class WorkflowRunnerService {
   }
 
   private async prepareRunItems(input: {
-    userId: string;
     runDir: string;
     selectedInputs: Record<string, string | string[]>;
     textInputs: Record<string, string[]>;
     exportDirs: Record<string, string[]>;
     exportRoot?: string;
-    uploadedFiles: Express.Multer.File[];
     steps: RunStep[];
   }): Promise<PreparedRunItem[]> {
     type BatchValue =
-      | { kind: "upload"; inputName: string; file: Express.Multer.File; exportDir?: string }
       | { kind: "selected"; inputName: string; relativePath: string; exportDir?: string }
       | { kind: "text"; inputName: string; value: string; exportRoot?: string };
 
@@ -548,14 +581,6 @@ export class WorkflowRunnerService {
     const appendValue = (inputName: string, value: BatchValue) => {
       valuesByInput.set(inputName, [...(valuesByInput.get(inputName) || []), value]);
     };
-
-    const uploadIndexes = new Map<string, number>();
-    for (const file of input.uploadedFiles) {
-      const inputName = file.fieldname === "files" ? path.parse(file.originalname).name : file.fieldname;
-      const valueIndex = uploadIndexes.get(inputName) || 0;
-      uploadIndexes.set(inputName, valueIndex + 1);
-      appendValue(inputName, { kind: "upload", inputName, file, exportDir: input.exportDirs[inputName]?.[valueIndex] });
-    }
 
     for (const [inputName, selectedValue] of Object.entries(input.selectedInputs || {})) {
       const selectedPaths = (Array.isArray(selectedValue) ? selectedValue : [selectedValue]).filter(Boolean);
@@ -623,15 +648,8 @@ export class WorkflowRunnerService {
           directExportDirs.push(value.exportDir.trim());
         }
 
-        if (value.kind === "upload") {
-          const storedFile = await fileStorageService.saveRunUpload(dirs.inputDir, value.inputName, value.file);
-          inputFiles.push({ ...storedFile, itemId });
-          labels.push(value.file.originalname);
-          continue;
-        }
-
         if (value.kind === "selected") {
-          const storedFile = await fileStorageService.copySelectedInput(input.userId, value.relativePath, dirs.inputDir, value.inputName);
+          const storedFile = await fileStorageService.copySelectedInput(value.relativePath, dirs.inputDir, value.inputName);
           inputFiles.push({ ...storedFile, itemId });
           labels.push(path.basename(value.relativePath));
           continue;
@@ -793,7 +811,6 @@ export class WorkflowRunnerService {
     execution: Execution;
     stepIndex: number;
     runId: string;
-    userId: string;
     itemId: string;
     node: WorkflowNode;
     exportDir?: string;
@@ -842,7 +859,6 @@ export class WorkflowRunnerService {
       if (path.isAbsolute(candidate.relativePath)) {
         throw new Error(`Auto download source must be a stored relative path: ${candidate.relativePath}`);
       }
-      fileStorageService.assertUserOwnsPath(input.userId, candidate.relativePath);
       const sourcePath = fileStorageService.resolveRelativePath(candidate.relativePath);
       const sourceStat = await fs.stat(sourcePath);
       if (!sourceStat.isFile()) {
@@ -925,44 +941,6 @@ export class WorkflowRunnerService {
     }
     const keys = Object.keys(value as Record<string, unknown>);
     return `Available ${scopeName} keys: ${keys.length ? keys.join(", ") : "none"}.`;
-  }
-
-  private resolveExecutionOrder(nodes: WorkflowNode[], edges: WorkflowEdge[]) {
-    const nodeById = new Map(nodes.map((node) => [node.id, node]));
-    const indegree = new Map(nodes.map((node) => [node.id, 0]));
-    const outgoing = new Map<string, WorkflowEdge[]>();
-
-    for (const edge of edges) {
-      if (!nodeById.has(edge.source) || !nodeById.has(edge.target)) {
-        throw new HttpError(400, `Edge ${edge.id} references a missing node`);
-      }
-      indegree.set(edge.target, (indegree.get(edge.target) || 0) + 1);
-      outgoing.set(edge.source, [...(outgoing.get(edge.source) || []), edge]);
-    }
-
-    const queue = nodes.filter((node) => (indegree.get(node.id) || 0) === 0);
-    const ordered: WorkflowNode[] = [];
-
-    while (queue.length > 0) {
-      const node = queue.shift() as WorkflowNode;
-      ordered.push(node);
-      for (const edge of outgoing.get(node.id) || []) {
-        const nextValue = (indegree.get(edge.target) || 0) - 1;
-        indegree.set(edge.target, nextValue);
-        if (nextValue === 0) {
-          const nextNode = nodeById.get(edge.target);
-          if (nextNode) {
-            queue.push(nextNode);
-          }
-        }
-      }
-    }
-
-    if (ordered.length !== nodes.length) {
-      throw new HttpError(400, "Workflow graph must be acyclic");
-    }
-
-    return ordered;
   }
 
   private normalizeStoredFile(value: unknown): StoredFile {

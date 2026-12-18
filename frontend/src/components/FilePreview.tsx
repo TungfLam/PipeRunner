@@ -10,10 +10,11 @@ import type { StoredFile } from "../types/domain";
 import { readableBytes } from "../utils/status";
 
 interface Props {
+  runId: string;
   file: StoredFile;
 }
 
-export function FilePreview({ file }: Props) {
+export function FilePreview({ runId, file }: Props) {
   const [text, setText] = useState("");
   const [objectUrl, setObjectUrl] = useState("");
   const [loading, setLoading] = useState(false);
@@ -31,7 +32,7 @@ export function FilePreview({ file }: Props) {
       setObjectUrl("");
       try {
         if (file.preview === "text" || file.preview === "json") {
-          const response = await api.get("/files/preview", {
+          const response = await api.get(`/runs/${runId}/files/preview`, {
             params: { path: file.relativePath },
             responseType: "text",
             signal: abort.signal
@@ -42,7 +43,7 @@ export function FilePreview({ file }: Props) {
           return;
         }
         if (file.preview) {
-          const response = await api.get("/files/preview", {
+          const response = await api.get(`/runs/${runId}/files/preview`, {
             params: { path: file.relativePath },
             responseType: "blob",
             signal: abort.signal
@@ -68,7 +69,7 @@ export function FilePreview({ file }: Props) {
       abort.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [file.relativePath, file.preview]);
+  }, [runId, file.relativePath, file.preview]);
 
   return (
     <Box sx={{ border: "1px solid", borderColor: "divider", borderRadius: 1, p: 1.5, bgcolor: "background.paper" }}>
@@ -79,7 +80,7 @@ export function FilePreview({ file }: Props) {
         <Typography variant="caption" color="text.secondary">
           {readableBytes(file.size)}
         </Typography>
-        <Button size="small" startIcon={<DownloadIcon />} onClick={() => downloadRelativeFile(file.relativePath)}>
+        <Button size="small" startIcon={<DownloadIcon />} onClick={() => downloadRelativeFile(runId, file.relativePath)}>
           Download
         </Button>
       </Stack>

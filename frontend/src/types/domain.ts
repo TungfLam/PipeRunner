@@ -2,18 +2,7 @@ export type PreviewType = "video" | "audio" | "text" | "json" | "image";
 export type RunStatus = "await" | "running" | "success" | "failed" | "cancelled";
 export type StepStatus = "await" | "running" | "success" | "failed" | "skipped" | "cancelled";
 
-export interface User {
-  id: string;
-  username: string;
-}
 
-export interface Project {
-  _id: string;
-  name: string;
-  description: string;
-  createdAt: string;
-  updatedAt: string;
-}
 
 export interface ToolCommandConfig {
   bin: string;
@@ -65,10 +54,9 @@ export interface WorkflowEdgeConfig {
 }
 
 export interface Workflow {
+  executionOrder?: string[] | null;
   defaultExportRoot?: string;
   _id: string;
-  userId: string;
-  projectId: string;
   name: string;
   description: string;
   nodes: WorkflowNodeConfig[];
@@ -134,10 +122,8 @@ export interface WorkflowRunItem {
 
 export interface WorkflowRun {
   revision?: number;
-  workflowSnapshot?: Pick<Workflow, "name" | "nodes" | "edges">;
+  workflowSnapshot?: Pick<Workflow, "name" | "nodes" | "edges" | "executionOrder">;
   _id: string;
-  userId: string;
-  projectId: string;
   workflowId: string;
   status: RunStatus;
   startedAt?: string;
@@ -145,7 +131,6 @@ export interface WorkflowRun {
   workingDir?: string;
   inputFiles: StoredFile[];
   outputFiles: StoredFile[];
-  storageBytes?: number;
   steps: RunStep[];
   items?: WorkflowRunItem[];
   params?: Record<string, string | number | boolean>;
@@ -153,3 +138,11 @@ export interface WorkflowRun {
   createdAt: string;
   updatedAt: string;
 }
+
+export type RecentRun = Pick<WorkflowRun, "_id" | "workflowId" | "status" | "createdAt"> & { workflowName: string };
+
+export type RunHistoryEntry = RecentRun & Pick<WorkflowRun, "startedAt" | "finishedAt"> & {
+  storageBytes: number;
+  stepCount: number;
+  outputCount: number;
+};

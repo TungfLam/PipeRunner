@@ -61,18 +61,17 @@ const workflowEdgeSchema = new Schema(
 
 const workflowSchema = new Schema(
   {
-    userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
-    projectId: { type: Schema.Types.ObjectId, ref: "Project", required: true, index: true },
     name: { type: String, required: true, trim: true },
     description: { type: String, default: "" },
     defaultExportRoot: { type: String, default: "" },
+    executionOrder: { type: [String], default: undefined },
     nodes: [workflowNodeSchema],
     edges: [workflowEdgeSchema]
   },
   { timestamps: true }
 );
 
-workflowSchema.index({ userId: 1, projectId: 1, updatedAt: -1 });
+workflowSchema.index({ updatedAt: -1 });
 
 export type WorkflowDocument = InferSchemaType<typeof workflowSchema> & { _id: unknown };
 export const WorkflowModel = model("Workflow", workflowSchema);

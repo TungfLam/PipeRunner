@@ -1,6 +1,5 @@
 import fs from "fs/promises";
 import path from "path";
-import type { Express } from "express";
 import { env } from "../config/env";
 import type { StoredFile } from "../types/domain";
 import { HttpError } from "../utils/httpError";
@@ -39,7 +38,7 @@ export class FileStorageService {
       throw new HttpError(400, "Path must be relative to DATA_ROOT");
     }
 
-    const normalized = path.normalize(relativePath).replace(/^(\.\.(\/|\\|$))+/, "");
+    const normalized = path.normalize(relativePath);
     const absolutePath = path.resolve(env.DATA_ROOT, normalized);
     const dataRoot = path.resolve(env.DATA_ROOT);
     if (absolutePath !== dataRoot && !absolutePath.startsWith(`${dataRoot}${path.sep}`)) {
@@ -47,6 +46,31 @@ export class FileStorageService {
     }
 
     return absolutePath;
+  }
+
+  async resolveRunPath(workingDir: string | null | undefined, relativePath: string) {
+    if (!workingDir) throw new HttpError(404, "Run directory not found");
+    const root = this.resolveRelativePath(workingDir);
+    const file = this.resolveRelativePath(relativePath);
+    const inside = (parent: string, child: string) => child.startsWith(parent + path.sep);
+    if (!inside(root, file)) throw new HttpError(404, "Run file not found");
+    const realRoot = await fs.realpath(root).catch(() => undefined);
+    const realDataRoot = await fs.realpath(env.DATA_ROOT);
+    if (!realRoot || !inside(realDataRoot, realRoot)) throw new HttpError(404, "Run directory not found");
+    // Logs may not exist yet. Check the nearest existing ancestor for symlink escapes.
+    let ancestor = file;
+    while (inside(root, ancestor)) {
+      const real = await fs.realpath(ancestor).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (real) {
+        if (!inside(realRoot, real)) throw new HttpError(404, "Run file not found");
+        break;
+      }
+      ancestor = path.dirname(ancestor);
+    }
+    return file;
   }
 
   relativeFromAbsolute(absolutePath: string) {
@@ -58,22 +82,9 @@ export class FileStorageService {
     return toPosix(path.relative(dataRoot, resolved));
   }
 
-  assertUserOwnsPath(userId: string, relativePath: string) {
-    const normalized = toPosix(path.normalize(relativePath));
-    if (!normalized.startsWith(`users/${userId}/`)) {
-      throw new HttpError(403, "File is outside the current user scope");
-    }
-  }
-
-  async createProjectFilesDir(userId: string, projectId: string) {
-    const dir = path.join(env.DATA_ROOT, "users", userId, "projects", projectId, "files");
-    await fs.mkdir(dir, { recursive: true });
-    return dir;
-  }
-
-  async createRunDirs(userId: string, projectId: string, runId: string) {
+  async createRunDirs(runId: string) {
     const folderName = `${timestampSlug()}_${runId}`;
-    const runDir = path.join(env.DATA_ROOT, "users", userId, "projects", projectId, "runs", folderName);
+    const runDir = path.join(env.DATA_ROOT, "runs", folderName);
     const inputDir = path.join(runDir, "input");
     const outputDir = path.join(runDir, "output");
     const tempDir = path.join(runDir, "temp");
@@ -82,47 +93,17 @@ export class FileStorageService {
     return { runDir, inputDir, outputDir, tempDir, logsDir };
   }
 
-  async saveProjectUpload(userId: string, projectId: string, file: Express.Multer.File): Promise<StoredFile> {
-    const dir = await this.createProjectFilesDir(userId, projectId);
-    const safeName = `${Date.now()}_${sanitizeFileName(file.originalname)}`;
-    const absolutePath = path.join(dir, safeName);
-    await fs.writeFile(absolutePath, file.buffer);
-    const relativePath = this.relativeFromAbsolute(absolutePath);
-    return {
-      name: safeName,
-      originalName: file.originalname,
-      mimeType: file.mimetype,
-      size: file.size,
-      relativePath,
-      preview: previewTypeForPath(safeName)
-    };
-  }
-
-  async saveRunUpload(inputDir: string, inputName: string, file: Express.Multer.File): Promise<StoredFile> {
-    const safeName = `${sanitizeFileName(inputName)}_${sanitizeFileName(file.originalname)}`;
-    const absolutePath = path.join(inputDir, safeName);
-    await fs.writeFile(absolutePath, file.buffer);
-    return {
-      name: inputName,
-      originalName: file.originalname,
-      mimeType: file.mimetype,
-      size: file.size,
-      relativePath: this.relativeFromAbsolute(absolutePath),
-      preview: previewTypeForPath(safeName)
-    };
-  }
-
-  async copySelectedInput(userId: string, sourceRelativePath: string, inputDir: string, inputName: string): Promise<StoredFile> {
-    this.assertUserOwnsPath(userId, sourceRelativePath);
-    const sourceAbsolutePath = this.resolveRelativePath(sourceRelativePath);
-    const sourceStat = await fs.stat(sourceAbsolutePath);
+  async copySelectedInput(sourceRelativePath: string, inputDir: string, inputName: string): Promise<StoredFile> {
+    if (!path.isAbsolute(sourceRelativePath)) throw new HttpError(400, "File input must be an absolute path");
+    const sourceAbsolutePath = sourceRelativePath;
+    const sourceStat = await fs.stat(sourceAbsolutePath).catch(() => { throw new HttpError(400, `Cannot read input file: ${sourceRelativePath}`); });
     if (!sourceStat.isFile()) {
       throw new HttpError(400, "Selected input path is not a file");
     }
 
     const safeName = `${sanitizeFileName(inputName)}_${sanitizeFileName(path.basename(sourceRelativePath))}`;
     const destination = path.join(inputDir, safeName);
-    await fs.copyFile(sourceAbsolutePath, destination);
+    await fs.copyFile(sourceAbsolutePath, destination).catch(() => { throw new HttpError(400, `Cannot copy input file: ${sourceRelativePath}`); });
     return {
       name: inputName,
       originalName: path.basename(sourceRelativePath),
@@ -130,47 +111,6 @@ export class FileStorageService {
       relativePath: this.relativeFromAbsolute(destination),
       preview: previewTypeForPath(safeName)
     };
-  }
-
-  async listFilesUnder(userId: string, relativeDir: string): Promise<StoredFile[]> {
-    this.assertUserOwnsPath(userId, relativeDir.endsWith("/") ? relativeDir : `${relativeDir}/`);
-    const baseAbsolute = this.resolveRelativePath(relativeDir);
-    const results: StoredFile[] = [];
-
-    async function walk(dir: string) {
-      const entries = await fs.readdir(dir, { withFileTypes: true });
-      await Promise.all(
-        entries.map(async (entry) => {
-          const absolutePath = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            await walk(absolutePath);
-            return;
-          }
-          if (!entry.isFile()) {
-            return;
-          }
-          const stat = await fs.stat(absolutePath);
-          const relativePath = toPosix(path.relative(env.DATA_ROOT, absolutePath));
-          results.push({
-            name: entry.name,
-            size: stat.size,
-            relativePath,
-            preview: previewTypeForPath(entry.name)
-          });
-        })
-      );
-    }
-
-    try {
-      await walk(baseAbsolute);
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return [];
-      }
-      throw error;
-    }
-
-    return results.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
   }
 
   async readText(relativePath: string, maxBytes = 2_000_000) {
@@ -186,14 +126,13 @@ export class FileStorageService {
     await fs.writeFile(path.join(runDir, "manifest.json"), JSON.stringify(manifest, null, 2));
   }
 
-  async removeRelativePath(userId: string, relativePath: string) {
-    this.assertUserOwnsPath(userId, relativePath.endsWith("/") ? relativePath : `${relativePath}/`);
+  async removeRelativePath(relativePath: string) {
     const absolutePath = this.resolveRelativePath(relativePath);
+    if (absolutePath === path.resolve(env.DATA_ROOT)) throw new HttpError(400, "Cannot remove DATA_ROOT");
     await fs.rm(absolutePath, { recursive: true, force: true });
   }
 
-  async estimateRelativePathSize(userId: string, relativePath: string) {
-    this.assertUserOwnsPath(userId, relativePath.endsWith("/") ? relativePath : `${relativePath}/`);
+  async estimateRelativePathSize(relativePath: string) {
     const absolutePath = this.resolveRelativePath(relativePath);
 
     async function walk(entryPath: string): Promise<number> {

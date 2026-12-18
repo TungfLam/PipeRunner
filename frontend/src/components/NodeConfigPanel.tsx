@@ -1,3 +1,4 @@
+import Inventory2OutlinedIcon from "@mui/icons-material/Inventory2Outlined";
 import AddIcon from "@mui/icons-material/Add";
 import CloseIcon from "@mui/icons-material/Close";
 import DeleteIcon from "@mui/icons-material/Delete";
@@ -35,8 +36,10 @@ interface Props {
   step?: RunStep;
   logs?: string;
   readOnly?: boolean;
+  normalizeOnOpen?: boolean;
   onClose: () => void;
   onChange?: (node: WorkflowNodeConfig) => void;
+  onArchive?: (node: WorkflowNodeConfig) => void;
   onDelete?: (nodeId: string) => void;
 }
 
@@ -182,7 +185,7 @@ function defaultOutput(): WorkflowOutputDefinition {
   };
 }
 
-export function NodeConfigPanel({ node, step, logs, readOnly = false, onClose, onChange, onDelete }: Props) {
+export function NodeConfigPanel({ node, step, logs, readOnly = false, normalizeOnOpen = true, onClose, onChange, onDelete, onArchive }: Props) {
   const [fixedOptionsText, setFixedOptionsText] = useState("");
   const [envText, setEnvText] = useState("");
   const [paramsText, setParamsText] = useState("");
@@ -195,7 +198,7 @@ export function NodeConfigPanel({ node, step, logs, readOnly = false, onClose, o
     setEnvText(objectToKeyValueLines(node.toolConfig.env));
     setParamsText(objectToKeyValueLines(node.defaultParams));
 
-    if (!readOnly && onChange) {
+    if (normalizeOnOpen && !readOnly && onChange) {
       const normalizedInputs = node.inputs.map(normalizeInputDefinition);
       const normalizedOutputs = node.outputs.map(normalizeOutputDefinition);
       const normalizedArgs = buildArgs(normalizedInputs, normalizedOutputs, nextFixedOptionsText);
@@ -248,7 +251,9 @@ export function NodeConfigPanel({ node, step, logs, readOnly = false, onClose, o
         ...node.toolConfig,
         ...(partial.toolConfig || {}),
         env: envLinesToObject(nextEnvText),
-        args: buildArgs(nextInputs, nextOutputs, nextFixedOptionsText)
+        args: !normalizeOnOpen && nextInputs === node.inputs && nextOutputs === node.outputs && nextFixedOptionsText === fixedOptionsText
+          ? node.toolConfig.args
+          : buildArgs(nextInputs, nextOutputs, nextFixedOptionsText)
       }
     });
   };
@@ -305,6 +310,13 @@ export function NodeConfigPanel({ node, step, logs, readOnly = false, onClose, o
         <Typography variant="subtitle1" sx={{ fontWeight: 700, flexGrow: 1 }} noWrap title={title}>
           {title}
         </Typography>
+        {!readOnly && onArchive && (
+          <Tooltip title="Save to Node Library">
+            <IconButton size="small" aria-label="Save to Node Library" onClick={() => onArchive(node)}>
+              <Inventory2OutlinedIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        )}
         {!readOnly && onDelete && (
           <Tooltip title="Delete node">
             <IconButton
